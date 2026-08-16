@@ -1,0 +1,58 @@
+;; daynaportfn.inf - DaynaPORT SCSI/Link companion function driver
+;;
+;; Binds to the DaynaPORT's device node.  The adapter enumerates as a SCSI
+;; Processor device (type 0x03, INQUIRY vendor "Dayna" / product "SCSI/Link"),
+;; and the storage port derives its hardware IDs from those INQUIRY fields.
+;; The exact encoding of the product string (spaces stripped; "/" handling) can
+;; differ across storage ports / firmware, so several candidates are listed.
+;; Verify the real IDs on your box: Device Manager -> the DaynaPORT node ->
+;; Details -> Hardware Ids, and add the exact string here.
+;;
+;; Install: pnputil /add-driver daynaportfn.inf /install
+
+[Version]
+Signature       = "$WINDOWS NT$"
+Class           = DaynaPort
+ClassGuid       = {a1e58b10-4d88-11ed-bdc3-0242ac120002}
+Provider        = %ProviderName%
+DriverVer       = 08/16/2026,1.0.0.0
+CatalogFile     = daynaportfn.cat
+
+[DestinationDirs]
+DefaultDestDir  = 12
+
+[Manufacturer]
+%ProviderName% = DaynaPortDevices, NTamd64
+
+[DaynaPortDevices.NTamd64]
+%DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI/Link&Rev_2.0f
+%DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI/Link&Rev_1.4a
+%DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI/Link
+%DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI
+%DeviceDesc% = DaynaPortFn_Install, SCSI\Processor
+
+[DaynaPortFn_Install.NT]
+CopyFiles = DaynaPortFn_CopyFiles
+
+[DaynaPortFn_CopyFiles]
+daynaportfn.sys
+
+[DaynaPortFn_Install.NT.Services]
+AddService = daynaportfn, 0x00000002, DaynaPortFn_Service
+
+[DaynaPortFn_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\daynaportfn.sys
+
+;; KMDF framework version (inbox on Windows 10 1809+; see README if an older
+;; build needs the WDF co-installer).
+[DaynaPortFn_Install.NT.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "DaynaPORT"
+DeviceDesc   = "DaynaPORT SCSI/Link protocol function driver"
+ServiceDesc  = "DaynaPORT SCSI/Link Protocol Function Driver"

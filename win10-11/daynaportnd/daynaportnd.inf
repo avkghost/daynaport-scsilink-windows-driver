@@ -1,0 +1,72 @@
+;; daynaportnd.inf - DaynaPORT SCSI/Link NDIS 6 miniport (Windows 10/11)
+;;
+;; This is the network-facing half of the two-driver design.  It does no SCSI
+;; work itself; it talks to daynaportfn.sys over the kernel IOCTL interface in
+;; ..\shared\daynafnapi.h and maps the polled DaynaPORT RX/TX onto NDIS.
+;;
+;; Root-enumerated install (no PCI/USB parent that NDIS knows about):
+;;   devcon install daynaportnd.inf ROOT\DAYNAPORTND
+;; Then bind the adapter under ncpa.cpl.
+;;
+;; Class=Net so the adapter shows up as a NIC.  The hardware ID is synthetic;
+;; the real SCSI-side device node is owned by daynaportfn.inf.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 08/16/2026,1.0.0.0
+CatalogFile = daynaportnd.cat
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+daynaportnd.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir          = 12
+daynaportnd_CopyFiles  = 12
+
+[Manufacturer]
+%ProviderName% = DaynaPortDevices, NTamd64
+
+[DaynaPortDevices.NTamd64]
+%DeviceDesc% = daynaportnd_Install, ROOT\DAYNAPORTND
+
+[daynaportnd_Install.NT]
+CopyFiles = daynaportnd_CopyFiles
+
+[daynaportnd_CopyFiles]
+daynaportnd.sys
+
+[daynaportnd_Install.NT.Services]
+AddService = daynaportnd, 0x00000002, daynaportnd_Service
+
+[daynaportnd_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\daynaportnd.sys
+
+;; NDIS miniports need the NetCfg/NetSetup handling so the adapter is
+;; manageable from ncpa.cpl.
+[daynaportnd_Install.NT.Net]
+AddReg = daynaportnd_NetReg
+
+[daynaportnd_Install.NT.NeedsRegistry]
+AddReg = daynaportnd_NetReg
+
+[daynaportnd_NetReg]
+HKLM, "SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\%DaynaNetInstance%", "NetCfgInstanceId", 0, "%DaynaNetInstance%"
+HKLM, "SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\%DaynaNetInstance%", "DriverDesc", 0, %DeviceDesc%
+HKLM, "SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\%DaynaNetInstance%", "Characteristics", 0x10001, 0x34
+
+[Strings]
+ProviderName    = "DaynaPORT"
+DeviceDesc      = "DaynaPORT SCSI/Link Ethernet Adapter"
+ServiceDesc     = "DaynaPORT SCSI/Link NDIS 6 Miniport"
+DiskName        = "DaynaPORT SCSI/Link driver disk"
+DaynaNetInstance = ""

@@ -1,0 +1,67 @@
+;; scsilink.inf - DaynaPORT SCSI/Link NDIS 5.1 miniport (Windows 2000 / XP)
+;;
+;; Single-module legacy driver: no companion, SCSI owned by the miniport.
+;; Root-enumerated install so NDIS picks it up as a NIC without a PnP parent:
+;;
+;;   Windows 2000:  Control Panel -> Network -> Adapters -> Add -> Have Disk
+;;   Windows XP:    Network Connections -> install -> Adapter -> Have Disk
+;;   or command line: devcon install scsilink.inf ROOT\SCSILINK
+;;
+;; The real device is a SCSI Processor device on the host's SCSI bus; the
+;; miniport discovers it at run time by scanning \Device\ScsiPortN, so this INF
+;; only needs to create the network device node.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4D36E972-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 08/16/2026,1.0.0.0
+CatalogFile = scsilink.cat
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+scsilink.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir = 12
+scsilink.ndi.CopyFiles = 12
+
+[Manufacturer]
+%ProviderName% = DaynaPortDevices, NTamd64
+
+[DaynaPortDevices.NTamd64]
+%DeviceDesc% = scsilink.ndi, ROOT\SCSILINK
+
+[DaynaPortDevices.NT]
+%DeviceDesc% = scsilink.ndi, ROOT\SCSILINK
+
+[scsilink.ndi]
+CopyFiles = scsilink.ndi.CopyFiles
+AddReg    = scsilink.ndi.AddReg
+
+[scsilink.ndi.CopyFiles]
+scsilink.sys
+
+[scsilink.ndi.AddReg]
+HKR, Ndi, Service, 0, "scsilink"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+[scsilink.ndi.Services]
+AddService = scsilink, 0x00000002, scsilink_Service_Inst
+
+[scsilink_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\scsilink.sys
+
+[Strings]
+ProviderName = "DaynaPORT"
+DeviceDesc   = "DaynaPORT SCSI/Link Ethernet Adapter"
+ServiceDesc  = "DaynaPORT SCSI/Link NDIS 5 Miniport"
+DiskName     = "DaynaPORT SCSI/Link driver disk"

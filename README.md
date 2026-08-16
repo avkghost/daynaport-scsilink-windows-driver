@@ -1,0 +1,52 @@
+# DaynaPORT SCSI/Link — Windows drivers
+
+Windows driver suite for the **DaynaPORT SCSI/Link** SCSI-to-Ethernet adapter
+(1990s real hardware; emulated by BlueSCSI V2, ZuluSCSI, PiSCSI).  One
+directory per Windows era, mirroring the sibling Linux repo
+(`daynaport-scsilink-linux-driver/`, the source of truth for the protocol).
+
+| Directory | Target OS | Shape | Tracks |
+|-----------|-----------|-------|--------|
+| `win10-11/` | Windows 10/11 | two-driver split: KMDF companion (`daynaportfn.sys`, owns SCSI) + NDIS 6 miniport (`daynaportnd.sys`) | `linux-7.0` |
+| `win2kxp/`  | Windows 2000 / XP | single NDIS 5.1 miniport, owns SCSI via `IOCTL_SCSI_PASS_THROUGH_DIRECT` | `linux-2.4` |
+| `winnt4/`   | Windows NT 4.0 | single NDIS 4.0 miniport, owns SCSI via SPTD | `linux-2.0` |
+| `win9x/`    | Windows 95/98/ME | NDIS 4.0 miniport + companion SCSI VxD (`daynasc.vxd`) | `linux-2.0` |
+
+Shared protocol core: `win10-11/shared/daynaport.h` (C89-clean, vendored from
+`lib/daynaport.h`; reached from the legacy dirs as
+`..\win10-11\shared\daynaport.h`).
+
+## Build toolchains
+
+| Era | Toolchain |
+|-----|-----------|
+| Win 10/11 | Visual Studio + WDK (KMDF 1.31, NDIS 6.40); `DaynaPort.sln` |
+| Win 2K/XP | XP DDK 3790 or WDK 7/7.1 build environment (`build -cZ`) |
+| NT 4.0 | NT 4.0 DDK (`build -cZ`) |
+| Win 9x | Windows 9x DDK (`build -cZ` in `win9x\` and `win9x\daynasc\`) |
+
+## Protocol facts (see `../daynaport-scsilink-linux-driver/reference/`)
+
+* Processor device (type 0x03), discovered by INQUIRY — never assume a target.
+* No receive interrupt — RX is polling-only via READ(6); one SCSI command slot
+  means TX/RX are arbitrated.
+* RX records: `[2-byte BE len][4-byte flags][frame]`, walk by length, stop on
+  zero-length; FCS unreliable.
+* MAC from RETRIEVE STATS (0x09) at init — never assume it.
+* After ENABLE, wait ~0.5 s before further commands.
+* BlueSCSI V2 is the primary target (Wi-Fi bridge joined first).
+
+## Legacy tunables
+
+Registry DWORDs under
+`HKLM\SYSTEM\CurrentControlSet\Services\scsilink\Parameters`:
+`PollMs` (80), `Poll0Ms` (20), `FastHold` (16), `TxBurst` (16), `RxReqLen`
+(4096), `UsbBridge` (0), `Debug` (0).
+
+## Status
+
+Win 10/11 and Win 2K/XP builds are complete; NT 4.0 and Win 9x are complete as
+scaffolds.  **Nothing in this repo has been compiled or validated against a
+Windows toolchain or real hardware** — see each directory's README for the
+build steps and per-era verification points (notably the `win9x` ASPI VxD
+service and the `daynaportfn.inf` hardware IDs).
