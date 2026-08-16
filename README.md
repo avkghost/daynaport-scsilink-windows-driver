@@ -55,3 +55,19 @@ scaffolds.  **Nothing in this repo has been compiled or validated against a
 Windows toolchain or real hardware** — see each directory's README for the
 build steps and per-era verification points (notably the `win9x` ASPI VxD
 service and the `daynaportfn.inf` hardware IDs).
+
+## Copyright / Trademarks
+
+Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev> — the original Linux
+drivers (`linux-7.0` / `linux-2.4` / `linux-2.0`) from which this Windows suite
+is ported.
+Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com> — the
+Windows ports, USB-bridge (chunked) support, and all subsequent improvements.
+
+This project is a reimplementation of a driver for the DaynaPORT SCSI/Link
+adapter (Dayna Communications, Inc.).  DaynaPORT and Dayna are trademarks of
+Dayna Communications, Inc.  This project is not affiliated with Dayna
+Communications, Inc.
+
+All source files are licensed under GPL-2.0 (see `LICENSE`); each carries an
+`SPDX-License-Identifier: GPL-2.0` marker.

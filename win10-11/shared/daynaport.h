@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
+ * Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
+ *   Original linux-7.0 driver core, of which this is a port.
+ * Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+ *   Windows port, USB-bridge (chunked) support, and improvements.
+ *
+ * DaynaPORT and Dayna are trademarks of Dayna Communications, Inc.
+ */
+/*
  * daynaport.h - DaynaPORT SCSI/Link protocol definitions, CDB assembly, RX frame
  *               parser, and adaptive-poll cadence: the version-independent core
  *               shared across every kernel-version driver in this repo.

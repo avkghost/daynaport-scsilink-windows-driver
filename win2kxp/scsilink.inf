@@ -1,3 +1,8 @@
+;; Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
+;;   Original linux-2.4 driver, of which this is a port.
+;; Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+;;   Windows port, USB-bridge (chunked) support, and improvements.
+;;
 ;; scsilink.inf - DaynaPORT SCSI/Link NDIS 5.1 miniport (Windows 2000 / XP)
 ;;
 ;; Single-module legacy driver: no companion, SCSI owned by the miniport.

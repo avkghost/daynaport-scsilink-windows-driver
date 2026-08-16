@@ -1,3 +1,10 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+ *   Windows 9x SCSI VxD support.
+ *
+ * DaynaPORT and Dayna are trademarks of Dayna Communications, Inc.
+ */
 /*
  * daynasc.vxd.c - dynamic SCSI VxD for the DaynaPORT SCSI/Link on Windows 9x.
  *

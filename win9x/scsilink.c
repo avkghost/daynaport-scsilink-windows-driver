@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
+ * Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
+ *   Original linux-2.0 driver, of which this is a port.
+ * Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+ *   Windows port, USB-bridge (chunked) support, and improvements.
+ *
+ * DaynaPORT and Dayna are trademarks of Dayna Communications, Inc.
+ */
+/*
  * scsilink.c - DaynaPORT SCSI/Link NDIS 4.0 miniport (Windows 95/98/ME)
  *
  * Legacy-era single-module build, mirroring the linux-2.0 driver.  Windows 9x

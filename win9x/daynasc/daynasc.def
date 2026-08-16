@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+;   Windows 9x SCSI VxD support.
 LIBRARY   DAYNASC
 DESCRIPTION 'DaynaPORT SCSI/Link SCSI VxD (Windows 9x)'
 EXETYPE   DEV386

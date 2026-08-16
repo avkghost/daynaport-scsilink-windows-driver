@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
+ * Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
+ *   Original linux-7.0 driver, of which this is a port.
+ * Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+ *   Windows port, USB-bridge (chunked) support, and improvements.
+ *
+ * DaynaPORT and Dayna are trademarks of Dayna Communications, Inc.
+ */
+/*
  * daynaportnd.c - DaynaPORT SCSI/Link NDIS 6 miniport (Windows 10/11).
  *
  * Presents the DaynaPORT SCSI/Link adapter to Windows as an 802.3 NIC.  It does

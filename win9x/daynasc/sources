@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+#   Windows 9x SCSI VxD support.
 TARGETNAME=daynasc
 TARGETPATH=obj
 TARGETTYPE=VXD
