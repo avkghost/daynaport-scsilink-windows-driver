@@ -19,7 +19,7 @@
  * NDIS 5.x additions.
  *
  * Tunables (HKLM\SYSTEM\CurrentControlSet\Services\scsilink\Parameters, DWORD):
- *   PollMs, Poll0Ms, FastHold, TxBurst, RxReqLen, UsbBridge, Debug
+ *   PollMs, Poll0Ms, FastHold, TxBurst, RxReqLen, UsbBridge, RawBridge, Debug
  */
 
 #include <ntddk.h>
@@ -34,8 +34,16 @@
 #define SCSILINK_DEFAULT_FAST_HOLD  16
 #define SCSILINK_DEFAULT_TX_BURST   16
 #define SCSILINK_DEFAULT_RX_REQ     4096
+#define SCSILINK_RX_REQ_MIN         2048   /* clamp floor (linux rx_req_len) */
+#define SCSILINK_RX_REQ_MAX         16384  /* clamp ceiling (linux RX_BUF_LEN) */
+#define SCSILINK_MAX_TX_BURST       16     /* clamp ceiling (linux TXQ_MAX) */
 #define SCSILINK_DEFAULT_USB_BRIDGE 0
+#define SCSILINK_DEFAULT_RAW_BRIDGE 0
 #define SCSILINK_DEFAULT_DEBUG      0
+
+/* ---- raw-bridge (BlueSCSI DaynaPORT over native SCSI) transfer caps ---- */
+#define SCSILINK_RAW_REQ    512    /* READ(6) request cap for the raw bridge */
+#define SCSILINK_RAW_CHUNK  512    /* WRITE(6) payload cap for the raw bridge */
 
 /* ---- limits ---- */
 #define SCSILINK_MAX_PORTS      16
@@ -94,6 +102,7 @@ typedef struct _SCSILINK_ADAPTER {
     /* tunables */
     ULONG       PollMs, Poll0Ms, FastHold, TxBurst, RxReqLen;
     ULONG       UsbBridge;      /* DWORD from the registry; used as boolean */
+    ULONG       RawBridge;      /* BlueSCSI raw bridge: chunk at 512, native SCSI */
     ULONG       Debug;
     LONG        FastLeft;
 
@@ -105,7 +114,8 @@ typedef struct _SCSILINK_ADAPTER {
     HANDLE      WorkerHandle;
 
     /* MAC + link */
-    UCHAR       MAC[6];
+    UCHAR       MAC[6];         /* permanent (device) MAC */
+    UCHAR       CurAddr[6];     /* current MAC (set-MAC override) */
     ULONG       PacketFilter;
     NDIS_MEDIA_STATE MediaState;
 
@@ -303,6 +313,7 @@ static BOOLEAN SCSLinkStartDevice(SCSILINK_ADAPTER *a)
         return FALSE;
     }
     RtlCopyMemory(a->MAC, stats, 6);
+    RtlCopyMemory(a->CurAddr, a->MAC, 6);
     return TRUE;
 }
 
@@ -316,6 +327,33 @@ static VOID SCSLinkScsiError(SCSILINK_ADAPTER *a)
                             NULL, 0);
         NdisMIndicateStatusComplete(a->NdisHandle);
     }
+}
+
+/* ------------------------------------------------------------------ *
+ *  Transfer-size policy.  Two chunked modes share the same 0x20-flagged
+ *  WRITE(6)/READ(6) machinery:
+ *    UsbBridge  -- USB MSC bridge caps every SCSI phase at 512 bytes;
+ *                  READ requests stay at RxReqLen (the bridge caps the
+ *                  reply), WRITE chunks are SCSILINK_TX_CHUNK (506).
+ *    RawBridge  -- BlueSCSI DaynaPORT raw bridge over native SCSI also
+ *                  serves exactly 512 bytes per READ/WRITE; READ requests
+ *                  and WRITE chunks are capped at 512.
+ *  Chunked mode is on when either flag is set.
+ * ------------------------------------------------------------------ */
+
+static BOOLEAN SCSLinkChunked(SCSILINK_ADAPTER *a)
+{
+    return a->UsbBridge || a->RawBridge;
+}
+
+static ULONG SCSLinkRxReq(SCSILINK_ADAPTER *a)
+{
+    return a->RawBridge ? SCSILINK_RAW_REQ : a->RxReqLen;
+}
+
+static ULONG SCSLinkChunkSize(SCSILINK_ADAPTER *a)
+{
+    return a->RawBridge ? SCSILINK_RAW_CHUNK : SCSILINK_TX_CHUNK;
 }
 
 /* ------------------------------------------------------------------ *
@@ -436,6 +474,7 @@ static int SCSLinkRxChunked(SCSILINK_ADAPTER *a, int *errors, int *unicast)
 {
     UCHAR cdb[6];
     NTSTATUS st;
+    ULONG req = SCSLinkRxReq(a);
     int rounds = 0;
     int got = 0;
 
@@ -443,10 +482,9 @@ static int SCSLinkRxChunked(SCSILINK_ADAPTER *a, int *errors, int *unicast)
         int e = 0, u = 0;
         enum daynaport_chunk_rc rc;
 
-        RtlZeroMemory(a->Rbuf, a->RxReqLen);
-        daynaport_cdb6(cdb, SCSILINK_CMD_RECV, (int)a->RxReqLen,
-                       SCSILINK_RECV_FLAG);
-        st = SCSLinkScsiCmd(a, cdb, SCSI_IOCTL_DATA_IN, a->Rbuf, a->RxReqLen);
+        RtlZeroMemory(a->Rbuf, req);
+        daynaport_cdb6(cdb, SCSILINK_CMD_RECV, (int)req, SCSILINK_RECV_FLAG);
+        st = SCSLinkScsiCmd(a, cdb, SCSI_IOCTL_DATA_IN, a->Rbuf, req);
         if (!NT_SUCCESS(st)) {
             if (++a->ScsiErr >= SCSILINK_ERR_THRESHOLD)
                 SCSLinkScsiError(a);
@@ -538,20 +576,21 @@ static BOOLEAN SCSLinkTxOne(SCSILINK_ADAPTER *a, PSCSILINK_TXSLOT slot)
         len = SCSILINK_MINFRAME;
     }
 
-    if (!a->UsbBridge) {
+    if (!SCSLinkChunked(a)) {
         daynaport_cdb6(cdb, SCSILINK_CMD_SEND, len, SCSILINK_SEND_FLAG);
         return NT_SUCCESS(SCSLinkScsiCmd(a, cdb, SCSI_IOCTL_DATA_OUT,
                                          slot->Data, (ULONG)len));
     }
 
-    /* USB bridge: split into <=506-byte WRITE(6) chunks. */
+    /* USB / raw bridge: split into <=512-byte WRITE(6) chunks. */
     {
+        ULONG chunkCap = SCSLinkChunkSize(a);
         int off = 0;
         while (off < len) {
             int chunk = len - off;
             UCHAR flag;
-            if (chunk > SCSILINK_TX_CHUNK)
-                chunk = SCSILINK_TX_CHUNK;
+            if ((ULONG)chunk > chunkCap)
+                chunk = (int)chunkCap;
             flag = (off + chunk < len) ? SCSILINK_TX_CHUNK_FLAG
                                        : SCSILINK_SEND_FLAG;
             daynaport_cdb6(cdb, SCSILINK_CMD_SEND, chunk, flag);
@@ -632,7 +671,9 @@ static VOID SCSLinkWorker(PVOID arg)
                           "%02x:%02x:%02x%s",
                           a->MAC[0], a->MAC[1], a->MAC[2],
                           a->MAC[3], a->MAC[4], a->MAC[5],
-                          a->UsbBridge ? " (USB bridge)" : "");
+                          a->UsbBridge ? " (USB bridge)"
+                                       : a->RawBridge ? " (raw bridge)"
+                                                      : "");
             } else {
                 NdisMSleep(SCSILINK_SCAN_RETRY_MS);
                 continue;
@@ -666,7 +707,7 @@ static VOID SCSLinkWorker(PVOID arg)
             int errors = 0, unicast = 0;
             int fast;
 
-            if (a->UsbBridge)
+            if (SCSLinkChunked(a))
                 SCSLinkRxChunked(a, &errors, &unicast);
             else
                 SCSLinkRxNative(a, &errors, &unicast);
@@ -715,6 +756,7 @@ static NDIS_STATUS SCSLinkInit(NDIS_HANDLE MiniportAdapterHandle,
     a->TxBurst = SCSILINK_DEFAULT_TX_BURST;
     a->RxReqLen = SCSILINK_DEFAULT_RX_REQ;
     a->UsbBridge = SCSILINK_DEFAULT_USB_BRIDGE;
+    a->RawBridge = SCSILINK_DEFAULT_RAW_BRIDGE;
     a->Debug = SCSILINK_DEFAULT_DEBUG;
     a->MediaState = NdisMediaStateDisconnected;
     a->ReasmLen = 0;
@@ -751,7 +793,7 @@ static NDIS_STATUS SCSLinkInit(NDIS_HANDLE MiniportAdapterHandle,
             SCSILINK_MEM_TAG);
     if (!a->TxSlots)
         goto err;
-    if (a->UsbBridge) {
+    if (SCSLinkChunked(a)) {
         a->Reasm = (PUCHAR)ExAllocatePoolWithTag(
                 NonPagedPool, SCSILINK_RX_MAXREC, SCSILINK_MEM_TAG);
         if (!a->Reasm)
@@ -775,9 +817,9 @@ static NDIS_STATUS SCSLinkInit(NDIS_HANDLE MiniportAdapterHandle,
         goto err;
 
     DAYNA_LOG(a, "initialized (PollMs=%lu Poll0Ms=%lu FastHold=%lu "
-              "TxBurst=%lu RxReqLen=%lu UsbBridge=%lu)",
+              "TxBurst=%lu RxReqLen=%lu UsbBridge=%lu RawBridge=%lu)",
               a->PollMs, a->Poll0Ms, a->FastHold, a->TxBurst, a->RxReqLen,
-              (ULONG)a->UsbBridge);
+              (ULONG)a->UsbBridge, (ULONG)a->RawBridge);
     return NDIS_STATUS_SUCCESS;
 
 err:
@@ -1015,7 +1057,9 @@ static NDIS_STATUS SCSLinkQueryInfo(NDIS_HANDLE MiniportAdapterContext,
     case OID_802_3_PERMANENT_ADDRESS:
     case OID_802_3_CURRENT_ADDRESS:
         if (InfoBufferLength >= 6) {
-            RtlCopyMemory(InfoBuffer, a->MAC, 6);
+            RtlCopyMemory(InfoBuffer,
+                          (Oid == OID_802_3_CURRENT_ADDRESS)
+                              ? a->CurAddr : a->MAC, 6);
             *BytesWritten = 6;
         } else {
             *BytesNeeded = 6;
@@ -1054,6 +1098,18 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
     *BytesNeeded = 0;
 
     switch (Oid) {
+    case OID_802_3_CURRENT_ADDRESS:
+        /* Host-side MAC override; the device MAC stays in a->MAC for
+         * OID_802_3_PERMANENT_ADDRESS. */
+        if (InfoBufferLength < 6) {
+            *BytesNeeded = 6;
+            status = NDIS_STATUS_BUFFER_TOO_SHORT;
+        } else {
+            RtlCopyMemory(a->CurAddr, InfoBuffer, 6);
+            *BytesRead = 6;
+        }
+        break;
+
     case OID_GEN_CURRENT_PACKET_FILTER:
         if (InfoBufferLength < sizeof(ULONG)) {
             *BytesNeeded = sizeof(ULONG);
@@ -1123,13 +1179,14 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
 
 static VOID SCSLinkReadTunables(SCSILINK_ADAPTER *a)
 {
-    RTL_QUERY_REGISTRY_TABLE table[7];
+    RTL_QUERY_REGISTRY_TABLE table[9];
     ULONG defPoll = SCSILINK_DEFAULT_POLL_MS;
     ULONG defPoll0 = SCSILINK_DEFAULT_POLL0_MS;
     ULONG defHold = SCSILINK_DEFAULT_FAST_HOLD;
     ULONG defBurst = SCSILINK_DEFAULT_TX_BURST;
     ULONG defReq = SCSILINK_DEFAULT_RX_REQ;
     ULONG defUsb = SCSILINK_DEFAULT_USB_BRIDGE;
+    ULONG defRaw = SCSILINK_DEFAULT_RAW_BRIDGE;
     ULONG defDbg = SCSILINK_DEFAULT_DEBUG;
 
     RtlZeroMemory(table, sizeof(table));
@@ -1176,14 +1233,38 @@ static VOID SCSLinkReadTunables(SCSILINK_ADAPTER *a)
     table[5].DefaultLength = sizeof(ULONG);
 
     table[6].Flags = RTL_QUERY_REGISTRY_DIRECT;
-    table[6].Name = L"Debug";
-    table[6].EntryContext = &a->Debug;
+    table[6].Name = L"RawBridge";
+    table[6].EntryContext = &a->RawBridge;
     table[6].DefaultType = REG_DWORD;
-    table[6].DefaultData = &defDbg;
+    table[6].DefaultData = &defRaw;
     table[6].DefaultLength = sizeof(ULONG);
+
+    table[7].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[7].Name = L"Debug";
+    table[7].EntryContext = &a->Debug;
+    table[7].DefaultType = REG_DWORD;
+    table[7].DefaultData = &defDbg;
+    table[7].DefaultLength = sizeof(ULONG);
 
     RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"scsilink\\Parameters",
                            table, NULL, NULL);
+
+    /* Clamp like linux scsilink_set_tx_burst / scsilink_set_rx_req_len; a 0
+     * TxBurst stalls the fairness loop, an over-long RxReqLen overruns Rbuf. */
+    if (a->TxBurst < 1) {
+        DAYNA_LOG(a, "TxBurst clamped to 1");
+        a->TxBurst = 1;
+    } else if (a->TxBurst > SCSILINK_MAX_TX_BURST) {
+        DAYNA_LOG(a, "TxBurst clamped to %lu", (ULONG)SCSILINK_MAX_TX_BURST);
+        a->TxBurst = SCSILINK_MAX_TX_BURST;
+    }
+    if (a->RxReqLen < SCSILINK_RX_REQ_MIN) {
+        DAYNA_LOG(a, "RxReqLen clamped to %lu", (ULONG)SCSILINK_RX_REQ_MIN);
+        a->RxReqLen = SCSILINK_RX_REQ_MIN;
+    } else if (a->RxReqLen > SCSILINK_RX_REQ_MAX) {
+        DAYNA_LOG(a, "RxReqLen clamped to %lu", (ULONG)SCSILINK_RX_REQ_MAX);
+        a->RxReqLen = SCSILINK_RX_REQ_MAX;
+    }
 }
 
 /* ------------------------------------------------------------------ *

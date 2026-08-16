@@ -58,7 +58,7 @@ Launch the Windows 9x DDK build environment and run `build -cZ` in both
 ## Registry tunables
 
 Same `PollMs`, `Poll0Ms`, `FastHold`, `TxBurst`, `RxReqLen`, `UsbBridge`,
-`Debug` DWORDs under `HKLM\SYSTEM\CurrentControlSet\Services\scsilink\Parameters`.
+`RawBridge`, `Debug` DWORDs under `HKLM\SYSTEM\CurrentControlSet\Services\scsilink\Parameters`.
 
 ## Notes
 

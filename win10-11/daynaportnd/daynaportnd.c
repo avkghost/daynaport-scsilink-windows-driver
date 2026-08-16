@@ -57,10 +57,13 @@ typedef struct _DAYNA_ADAPTER {
 	LONG		FastLeft;
 	LONG		LastUcast;
 	ULONG		PollMs, Poll0Ms, FastHold, TxBurst;
+	ULONG		Debug;		/* debug bitmask (daynaportnd\Parameters) */
 	UCHAR		*IoctlBuf;	/* 16 KB READ result buffer */
 	UCHAR		*TxBuf;		/* write-request assembly buffer */
 	NDIS_HANDLE	NblPool;	/* RX NET_BUFFER_LIST pool */
 	DAYNAFN_INFO	Info;		/* MAC, usb_bridge, ready */
+	UCHAR		CurrentAddress[6];	/* set-MAC override (OID_802_3_CURRENT_ADDRESS) */
+	BOOLEAN		AddressOverride;
 	ULONG		RxOk, RxErr, RxBytes, RxNoBuffer;
 	ULONG		TxOk, TxErr, TxBytes;
 	ULONG		StatsAlignment, StatsCrc, StatsLost;
@@ -336,9 +339,9 @@ static VOID DaynaWorkerThread(PVOID Context)
 
 		/* Wait for TX work or the cadence interval -- UNLESS the last
 		 * READ returned data, in which case poll back-to-back; behind a
-		 * USB bridge also skip the sleep while the fast hold is active
-		 * (see scsilink_poll_thread). */
-		if (rxHot || (a->Info.UsbBridge && fast)) {
+		 * USB / raw bridge also skip the sleep while the fast hold is
+		 * active (see scsilink_poll_thread). */
+		if (rxHot || ((a->Info.UsbBridge || a->Info.RawBridge) && fast)) {
 			due.QuadPart = 0;		/* immediate */
 		} else {
 			ms = fast ? a->Poll0Ms : a->PollMs;
@@ -506,7 +509,9 @@ static NDIS_STATUS MpInitialize(NDIS_HANDLE MiniportAdapterHandle,
 		 a->Info.MacAddress[0], a->Info.MacAddress[1],
 		 a->Info.MacAddress[2], a->Info.MacAddress[3],
 		 a->Info.MacAddress[4], a->Info.MacAddress[5],
-		 a->Info.UsbBridge ? ", USB bridge (chunked RX/TX)" : "");
+		 a->Info.RawBridge
+		     ? ", raw bridge (512-byte READ/WRITE)"
+		     : a->Info.UsbBridge ? ", USB bridge (chunked RX/TX)" : "");
 	return NDIS_STATUS_SUCCESS;
 
 fail:
@@ -830,7 +835,11 @@ static NDIS_STATUS MpQueryOid(PDAYNA_ADAPTER a, PNDIS_OID_REQUEST req)
 		if (len < 6) {
 			status = NDIS_STATUS_BUFFER_TOO_SHORT;
 		} else {
-			RtlCopyMemory(buf, a->Info.MacAddress, 6);
+			RtlCopyMemory(buf,
+				      (oid == OID_802_3_CURRENT_ADDRESS &&
+				       a->AddressOverride)
+					  ? a->CurrentAddress
+					  : a->Info.MacAddress, 6);
 			req->DATA.QUERY_INFORMATION.BytesWritten = 6;
 			status = NDIS_STATUS_SUCCESS;
 		}
@@ -923,6 +932,15 @@ static NDIS_STATUS MpSetOid(PDAYNA_ADAPTER a, PNDIS_OID_REQUEST req)
 		if (len < sizeof(ULONG))
 			return NDIS_STATUS_INVALID_LENGTH;
 		a->PacketFilter = *(PULONG)buf;
+		return NDIS_STATUS_SUCCESS;
+	case OID_802_3_CURRENT_ADDRESS:
+		/* Host-side MAC override (linux ndo_set_mac_address /
+		 * eth_mac_addr): keep the device MAC in Info.MacAddress for
+		 * OID_802_3_PERMANENT_ADDRESS. */
+		if (len < 6)
+			return NDIS_STATUS_INVALID_LENGTH;
+		RtlCopyMemory(a->CurrentAddress, buf, 6);
+		a->AddressOverride = TRUE;
 		return NDIS_STATUS_SUCCESS;
 	case OID_802_3_MULTICAST_LIST: {
 		ULONG n = len / 6;
@@ -1038,6 +1056,7 @@ static VOID DaynaReadTunables(PDAYNA_ADAPTER a)
 	a->Poll0Ms = DAYNA_DEFAULT_POLL0_MS;
 	a->FastHold = DAYNA_DEFAULT_FAST_HOLD;
 	a->TxBurst = DAYNA_DEFAULT_TX_BURST;
+	a->Debug = 0;
 
 	RtlInitUnicodeString(&serviceKey, L"daynaportnd");
 	RtlZeroMemory(table, sizeof(table));
@@ -1056,9 +1075,19 @@ static VOID DaynaReadTunables(PDAYNA_ADAPTER a)
 	table[4].Flags = RTL_QUERY_REGISTRY_DIRECT;
 	table[4].Name = L"TxBurst";
 	table[4].EntryContext = &a->TxBurst;
+	table[5].Flags = RTL_QUERY_REGISTRY_DIRECT;
+	table[5].Name = L"Debug";
+	table[5].EntryContext = &a->Debug;
 
 	RtlQueryRegistryValues(RTL_REGISTRY_SERVICES | RTL_REGISTRY_OPTIONAL,
 			       serviceKey.Buffer, table, NULL, NULL);
+
+	/* Clamp TxBurst to [1, 16] like linux scsilink_set_tx_burst; a 0 or a
+	 * huge value would stall the worker's fairness loop. */
+	if (a->TxBurst < 1)
+		a->TxBurst = 1;
+	else if (a->TxBurst > DAYNA_DEFAULT_TX_BURST)
+		a->TxBurst = DAYNA_DEFAULT_TX_BURST;
 }
 
 static VOID DaynaCleanup(PDAYNA_ADAPTER a, BOOLEAN freeAdapter)

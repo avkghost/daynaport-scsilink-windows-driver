@@ -40,7 +40,7 @@ Output: `objfre\...\scsilink.sys` / `objchk\...\scsilink.sys`.
 ## Registry tunables
 
 Same `PollMs`, `Poll0Ms`, `FastHold`, `TxBurst`, `RxReqLen`, `UsbBridge`,
-`Debug` DWORDs as Win2K/XP, under
+`RawBridge`, `Debug` DWORDs as Win2K/XP, under
 `HKLM\SYSTEM\CurrentControlSet\Services\scsilink\Parameters`.
 
 ## Notes / known gaps

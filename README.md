@@ -41,7 +41,12 @@ Shared protocol core: `win10-11/shared/daynaport.h` (C89-clean, vendored from
 Registry DWORDs under
 `HKLM\SYSTEM\CurrentControlSet\Services\scsilink\Parameters`:
 `PollMs` (80), `Poll0Ms` (20), `FastHold` (16), `TxBurst` (16), `RxReqLen`
-(4096), `UsbBridge` (0), `Debug` (0).
+(4096), `UsbBridge` (0), `RawBridge` (0), `Debug` (0).
+
+The two bridge tunables select the 512-byte-phase chunked protocol.  `UsbBridge`
+is for a USB MSC bridge (WRITE chunks 506, READ requests stay at `RxReqLen`);
+`RawBridge` is for BlueSCSI's DaynaPORT raw bridge over native SCSI, which caps
+**both** READ and WRITE at 512 bytes (READ requests and WRITE chunks 512).
 
 ## Status
 

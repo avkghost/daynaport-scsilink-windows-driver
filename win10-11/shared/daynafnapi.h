@@ -42,6 +42,7 @@
 typedef struct _DAYNAFN_INFO {
 	UCHAR	MacAddress[6];		/* from RETRIEVE STATS at probe */
 	BOOLEAN	UsbBridge;		/* reached through a USB-SCSI bridge: chunk mode */
+	BOOLEAN	RawBridge;		/* BlueSCSI DaynaPORT raw bridge: 512-byte READ/WRITE */
 	BOOLEAN	Ready;			/* probe completed and MAC read */
 	UCHAR	FwRevision[8];		/* INQUIRY revision string, NUL-padded */
 } DAYNAFN_INFO, *PDAYNAFN_INFO;

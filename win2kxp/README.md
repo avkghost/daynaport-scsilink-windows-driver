@@ -29,6 +29,9 @@ NDIS 6/10-11 constraint).  Reuses the shared protocol core
   walk on this stack).  USB storage on Win2K/XP is `USBSTOR`, not
   `\Device\ScsiPortN`, so a BlueSCSI-V2-over-USB test target is **not** found
   by this scan — that needs a `USBSTOR` enumeration extension (TODO).
+* `RawBridge` is also a registry parameter: BlueSCSI's DaynaPORT raw bridge
+  over native SCSI caps both READ and WRITE at 512 bytes, so set it to 1 (and
+  `UsbBridge` stays 0) to switch READ requests and WRITE chunks to 512.
 
 ## Build
 
@@ -59,6 +62,7 @@ mirroring the linux-2.4 module parameters):
 | `TxBurst`   | 16  | max frames to send before one RX poll |
 | `RxReqLen`  | 4096 | bytes requested per READ (2048–16384) |
 | `UsbBridge` | 0   | USB MSC chunked mode (0=off) |
+| `RawBridge` | 0   | BlueSCSI DaynaPORT raw bridge: 512-byte READ/WRITE (0=off) |
 | `Debug`     | 0   | DbgPrint tracing on/off |
 
 ## Notes / known gaps

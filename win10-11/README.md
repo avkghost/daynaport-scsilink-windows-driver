@@ -96,7 +96,17 @@ mirroring the Linux `scsilink` module parameters):
 | `PollMs`   | 80  | Idle interval (ms) between empty READs |
 | `Poll0Ms`  | 20  | Fast interval (ms) during activity |
 | `FastHold` | 16  | Empty polls to stay fast after a burst |
-| `TxBurst`  | 16  | Max frames to send before one RX poll |
+| `TxBurst`  | 16  | Max frames to send before one RX poll (clamped to 1–16) |
+| `Debug`    | 0   | Debug bitmask (see Diagnostics) |
+
+Companion tunables under
+`HKLM\SYSTEM\CurrentControlSet\Services\daynaportfn\Parameters`:
+
+| Name | Default | Meaning |
+|------|---------|---------|
+| `RawBridge` | 0 | BlueSCSI DaynaPORT raw bridge: 512-byte READ/WRITE |
+| `RxReqLen`  | 4096 | Bytes requested per READ(6), clamped to 2048–16384 |
+| `Debug`     | 0   | Debug bitmask (see Diagnostics) |
 
 ## Testing against real hardware
 
@@ -106,6 +116,11 @@ mirroring the Linux `scsilink` module parameters):
 * **USB bridge:** when the BlueSCSI is reached over USB, transfers are chunked
   (flag `0x20`, ≤506-byte TX chunks, one record per READ).  `daynaport.h`
   handles this; expect lower throughput than native SCSI.
+* **Raw bridge:** BlueSCSI's DaynaPORT raw bridge over native SCSI caps both
+  READ and WRITE at 512 bytes.  Set
+  `HKLM\SYSTEM\CurrentControlSet\Services\daynaportfn\Parameters\RawBridge` to
+  1 (`reg add ... /v RawBridge /t REG_DWORD /d 1`) to switch READ requests and
+  WRITE chunks to 512; USB bridge detection is automatic, `RawBridge` is not.
 * **FCS is unreliable** (BlueSCSI pads runts to 60 bytes + valid FCS; PiSCSI
   to 128 + broken FCS) — the RX parser walks records by length and never
   validates FCS.
@@ -114,6 +129,12 @@ mirroring the Linux `scsilink` module parameters):
 ## Diagnostics
 
 * `dbgview` (DebugView) for `daynaportfn:` / `daynaportnd:` trace output.
+* The `Debug` bitmask (companion or miniport Parameters key):
+  - `1` — per-READ RX stats every 256 reads
+  - `2` — Dayna trace (probe CDB/result) plus one-shot fault breadcrumbs
+    (first transport error / RX poll / xmit / parse error / multi-chunk frame
+    after a failed ENABLE), mirroring linux-7.0 `debug`
+  - `4` — full per-command CDB/result trace
 * Watch the adapter in `ncpa.cpl` for link state (set from RETRIEVE STATS
   counters: frames/collisions indicate traffic, not link).
 * If RX shows nothing, check the DaynaPORT ENABLE state and the inbound ring

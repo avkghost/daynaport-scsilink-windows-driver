@@ -29,8 +29,18 @@
 #include "daynaport.h"		/* shared DaynaPORT protocol defs + RX parser */
 #include "daynafnapi.h"		/* inter-driver IOCTL interface */
 
-#define DAYNAFN_RX_REQ	4096	/* READ(6) allocation length hint (see linux SCSILINK_RX_REQ) */
+#define DAYNAFN_RX_REQ	4096	/* default READ(6) allocation length (see linux SCSILINK_RX_REQ) */
+#define DAYNAFN_RX_REQ_MIN 2048	/* clamp floor (mirror linux scsilink_set_rx_req_len) */
 #define DAYNAFN_TIMEOUT	10	/* SCSI pass-through timeout, seconds */
+
+/* debug bitmask (mirror the linux-7.0 `debug` module parameter) */
+#define DAYNAFN_DBG_RXSTATS 0x0001	/* per-READ RX stats every 256 reads */
+#define DAYNAFN_DBG_TRACE   0x0002	/* Dayna trace + one-shot fault breadcrumbs */
+#define DAYNAFN_DBG_CMD     0x0004	/* per-command CDB/result trace */
+
+/* raw-bridge (BlueSCSI DaynaPORT over native SCSI) transfer caps */
+#define SCSILINK_RAW_REQ	512	/* READ(6) request cap for the raw bridge */
+#define SCSILINK_RAW_CHUNK	512	/* WRITE(6) payload cap for the raw bridge */
 
 typedef struct _DEVICE_CONTEXT {
 	WDFDEVICE	Device;
@@ -38,8 +48,18 @@ typedef struct _DEVICE_CONTEXT {
 	UCHAR		MacAddress[6];
 	UCHAR		FwRevision[8];
 	BOOLEAN		UsbBridge;	/* behind a USB-SCSI bridge: chunk RX/TX */
+	BOOLEAN		RawBridge;	/* BlueSCSI DaynaPORT raw bridge: 512-byte READ/WRITE */
 	BOOLEAN		Ready;		/* probe succeeded (MAC read) */
-	LONG		ReasmLen;	/* USB-bridge frame reassembly state */
+	ULONG		RxReqLen;	/* READ(6) request length (clamped, see linux rx_req_len) */
+	ULONG		Debug;		/* debug bitmask (DAYNAFN_DBG_*) */
+	BOOLEAN		DiagEnableFailed;	/* one-shot breadcrumbs (trace bit 2) */
+	BOOLEAN		DiagFirstErrorLogged;
+	BOOLEAN		DiagFirstRxPollLogged;
+	BOOLEAN		DiagFirstXmitLogged;
+	BOOLEAN		DiagFirstChunkedLogged;
+	BOOLEAN		DiagFirstParseErrLogged;
+	ULONG		DiagReads;	/* total READ(6)s issued (stats bit 1) */
+	LONG		ReasmLen;	/* USB/raw-bridge frame reassembly state */
 	ULONG		RxErrors;	/* host-side parse/reassembly errors */
 	UCHAR		Rbuf[DAYNAFN_RBUF_LEN];
 	UCHAR		Tbuf[DAYNAFN_TBUF_LEN];
@@ -54,6 +74,11 @@ static void DaynaFnWaitMs(ULONG ms)
 
 	due.QuadPart = -(LONGLONG)ms * 10000;
 	KeDelayExecutionThread(KernelMode, FALSE, &due);
+}
+
+static BOOLEAN DaynaFnTrace(PDEVICE_CONTEXT dc, ULONG bits)
+{
+	return (dc->Debug & bits) != 0;
 }
 
 /* ----------------------------------------------------------------------- *
@@ -93,11 +118,90 @@ static NTSTATUS DaynaFnScsi(PDEVICE_CONTEXT dc, const UCHAR *cdb, UCHAR dir,
 	status = WdfIoTargetSendDeviceControlRequestSynchronously(
 			dc->Target, WDF_NO_SEND_OPTIONS, NULL,
 			IOCTL_SCSI_PASS_THROUGH_DIRECT, &mem, &mem, NULL, &iosb);
+	if (NT_SUCCESS(status)) {
+		if (sptd.ScsiStatus != 0)	/* SCSISTAT_GOOD */
+			status = STATUS_IO_DEVICE_ERROR;
+		else
+			status = iosb.Status;
+	}
+
+	if (DaynaFnTrace(dc, DAYNAFN_DBG_CMD)) {
+		DbgPrint("daynaportfn: cmd %02x%02x%02x%02x%02x%02x dir=%u "
+			 "len=%lu -> 0x%08lx (scsi 0x%x, info %lu)\n",
+			 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5],
+			 (unsigned)dir, len, status, sptd.ScsiStatus,
+			 (unsigned long)iosb.Information);
+	}
+	/* One-shot "first transport error after a failed ENABLE" breadcrumb,
+	 * mirroring linux scsilink_log_result's diag_first_err_logged. */
+	if (!NT_SUCCESS(status) && DaynaFnTrace(dc, DAYNAFN_DBG_TRACE) &&
+	    dc->DiagEnableFailed && !dc->DiagFirstErrorLogged) {
+		dc->DiagFirstErrorLogged = TRUE;
+		DbgPrint("daynaportfn: first transport error after failed "
+			 "ENABLE: cmd %02x%02x%02x%02x%02x%02x -> 0x%08lx\n",
+			 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5], status);
+	}
+	return status;
+}
+
+/* ----------------------------------------------------------------------- *
+ *  Transfer-size policy.  Two chunked modes share the same 0x20-flagged
+ *  WRITE(6)/READ(6) machinery:
+ *    UsbBridge  -- USB MSC bridge caps every SCSI phase at 512 bytes;
+ *                  READ requests stay at DAYNAFN_RX_REQ (the bridge caps the
+ *                  reply), WRITE chunks are SCSILINK_TX_CHUNK (506).
+ *    RawBridge  -- BlueSCSI DaynaPORT raw bridge over native SCSI also
+ *                  serves exactly 512 bytes per READ/WRITE; READ requests
+ *                  and WRITE chunks are capped at 512.
+ *  Chunked mode is on when either flag is set.
+ * ----------------------------------------------------------------------- */
+
+static BOOLEAN DaynaFnChunked(PDEVICE_CONTEXT dc)
+{
+	return dc->UsbBridge || dc->RawBridge;
+}
+
+static ULONG DaynaFnRxReq(PDEVICE_CONTEXT dc)
+{
+	return dc->RawBridge ? SCSILINK_RAW_REQ : dc->RxReqLen;
+}
+
+static ULONG DaynaFnChunkSize(PDEVICE_CONTEXT dc)
+{
+	return dc->RawBridge ? SCSILINK_RAW_CHUNK : SCSILINK_TX_CHUNK;
+}
+
+/*
+ * Read a DWORD tunable from
+ * HKLM\SYSTEM\CurrentControlSet\Services\daynaportfn\Parameters (set up by the
+ * INF).  Returns the default when the value is absent, clamped to [min, max].
+ */
+static ULONG DaynaFnReadParam(WDFDRIVER Driver, PCWSTR name,
+			      ULONG dflt, ULONG min, ULONG max)
+{
+	WDFKEY key;
+	ULONG value;
+	NTSTATUS status;
+
+	status = WdfDriverOpenParametersRegistryKey(Driver, KEY_READ,
+						    WDF_NO_OBJECT_ATTRIBUTES,
+						    &key);
 	if (!NT_SUCCESS(status))
-		return status;
-	if (sptd.ScsiStatus != 0)	/* SCSISTAT_GOOD */
-		return STATUS_IO_DEVICE_ERROR;
-	return iosb.Status;
+		return dflt;
+	status = WdfRegistryQueryULong(key, name, &value);
+	WdfRegistryCloseKey(key);
+	if (!NT_SUCCESS(status))
+		value = dflt;
+	if (value < min)
+		return min;
+	if (value > max)
+		return max;
+	return value;
+}
+
+static BOOLEAN DaynaFnReadRawBridge(WDFDRIVER Driver)
+{
+	return DaynaFnReadParam(Driver, L"RawBridge", 0, 0, 1) != 0;
 }
 
 /* ----------------------------------------------------------------------- *
@@ -172,40 +276,75 @@ static ULONG DaynaFnRxPoll(PDEVICE_CONTEXT dc, RX_RESULT *res)
 	ULONG got = 0;
 	int errors = 0;
 	int unicast = 0;
+	ULONG reads = 0;
 
 	memset(dc->Rbuf, 0, DAYNAFN_RBUF_LEN);
 
-	if (dc->UsbBridge) {
-		/* USB MSC bridge: one frame record per READ; a frame larger than
-		 * the endpoint buffer spans several READs.  Issue back-to-back
-		 * READs until the reassembler finishes a frame or the device
-		 * returns empty (see scsilink_rx_poll). */
+	if (DaynaFnChunked(dc)) {
+		ULONG req = DaynaFnRxReq(dc);
+
+		/* USB MSC / raw bridge: one frame record per READ; a frame
+		 * larger than the endpoint buffer spans several READs.  Issue
+		 * back-to-back READs until the reassembler finishes a frame or
+		 * the device returns empty (see scsilink_rx_poll). */
 		for (;;) {
 			enum daynaport_chunk_rc rc;
 
-			daynaport_cdb6(cdb, SCSILINK_CMD_RECV, DAYNAFN_RX_REQ,
+			daynaport_cdb6(cdb, SCSILINK_CMD_RECV, (int)req,
 				       SCSILINK_RECV_FLAG);
 			DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_IN, dc->Rbuf,
 				    DAYNAFN_RBUF_LEN);
+			reads++;
 			rc = daynaport_rx_chunk(dc->Rbuf, DAYNAFN_RBUF_LEN,
 						dc->Reasm, SCSILINK_RX_MAXREC,
 						&dc->ReasmLen,
 						DaynaFnAppendFrame, res,
 						&errors, &unicast);
-			if (rc == DAYNAPORT_CHUNK_MORE)
+			if (rc == DAYNAPORT_CHUNK_MORE) {
+				if (DaynaFnTrace(dc, DAYNAFN_DBG_TRACE) &&
+				    !dc->DiagFirstChunkedLogged) {
+					dc->DiagFirstChunkedLogged = TRUE;
+					DbgPrint("daynaportfn: first multi-chunk "
+						 "frame (USB/raw bridge)\n");
+				}
 				continue;	/* next chunk of the same frame */
+			}
 			if (rc == DAYNAPORT_CHUNK_DONE)
 				got++;
 			break;			/* DONE, EMPTY, or ERROR */
 		}
 	} else {
-		daynaport_cdb6(cdb, SCSILINK_CMD_RECV, DAYNAFN_RX_REQ,
+		daynaport_cdb6(cdb, SCSILINK_CMD_RECV, (int)dc->RxReqLen,
 			       SCSILINK_RECV_FLAG);
 		DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_IN, dc->Rbuf,
 			    DAYNAFN_RBUF_LEN);
+		reads = 1;
 		got = daynaport_rx_parse(dc->Rbuf, DAYNAFN_RBUF_LEN,
 					 DaynaFnAppendFrame, res,
 					 &errors, &unicast, NULL);
+	}
+
+	/* One-shot "first RX poll after a failed ENABLE" breadcrumb (linux
+	 * scsilink_rx_poll's diag_first_rxpoll_logged). */
+	if (DaynaFnTrace(dc, DAYNAFN_DBG_TRACE) && dc->DiagEnableFailed &&
+	    !dc->DiagFirstRxPollLogged) {
+		dc->DiagFirstRxPollLogged = TRUE;
+		DbgPrint("daynaportfn: first RX poll after failed ENABLE\n");
+	}
+	if (errors > 0 && DaynaFnTrace(dc, DAYNAFN_DBG_TRACE) &&
+	    !dc->DiagFirstParseErrLogged) {
+		dc->DiagFirstParseErrLogged = TRUE;
+		DbgPrint("daynaportfn: first RX parse/reassembly error "
+			 "(%d errors)\n", errors);
+	}
+
+	dc->DiagReads += reads;
+	if (DaynaFnTrace(dc, DAYNAFN_DBG_RXSTATS) &&
+	    (dc->DiagReads % 256) < reads) {
+		DbgPrint("daynaportfn: reads=%lu got=%lu unicast=%d "
+			 "errors=%d reasm=%ld\n",
+			 dc->DiagReads, got, unicast, errors,
+			 (long)dc->ReasmLen);
 	}
 
 	res->errors = (ULONG)errors;
@@ -225,6 +364,14 @@ static NTSTATUS DaynaFnTxOne(PDEVICE_CONTEXT dc, ULONG len)
 	ULONG orig = len;
 	ULONG off = 0;
 
+	/* One-shot "first xmit after a failed ENABLE" breadcrumb (linux
+	 * scsilink_tx_one's diag_first_xmit_logged). */
+	if (DaynaFnTrace(dc, DAYNAFN_DBG_TRACE) && dc->DiagEnableFailed &&
+	    !dc->DiagFirstXmitLogged) {
+		dc->DiagFirstXmitLogged = TRUE;
+		DbgPrint("daynaportfn: first xmit after failed ENABLE\n");
+	}
+
 	if (len > SCSILINK_MAXFRAME)
 		len = SCSILINK_MAXFRAME;
 	if (len < SCSILINK_MINFRAME) {
@@ -232,35 +379,39 @@ static NTSTATUS DaynaFnTxOne(PDEVICE_CONTEXT dc, ULONG len)
 		len = SCSILINK_MINFRAME;
 	}
 
-	if (!dc->UsbBridge) {
+	if (!DaynaFnChunked(dc)) {
 		daynaport_cdb6(cdb, SCSILINK_CMD_SEND, (int)len,
 			       SCSILINK_SEND_FLAG);
 		return DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_OUT, dc->Tbuf, len);
 	}
 
-	while (len > 0) {
-		ULONG chunk = len;
-		UCHAR flag;
+	{
+		ULONG chunkCap = DaynaFnChunkSize(dc);
 
-		if (chunk > SCSILINK_TX_CHUNK)
-			chunk = SCSILINK_TX_CHUNK;
-		flag = (chunk < len) ? SCSILINK_TX_CHUNK_FLAG
-				     : SCSILINK_SEND_FLAG;
+		while (len > 0) {
+			ULONG chunk = len;
+			UCHAR flag;
 
-		daynaport_cdb6(cdb, SCSILINK_CMD_SEND, (int)chunk, flag);
-		if (!NT_SUCCESS(DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_OUT,
-					    dc->Tbuf + off, chunk))) {
-			if (flag == SCSILINK_TX_CHUNK_FLAG) {
-				/* abort the partial chain with a zero-length WRITE */
-				daynaport_cdb6(cdb, SCSILINK_CMD_SEND, 0,
-					       SCSILINK_SEND_FLAG);
-				DaynaFnScsi(dc, cdb,
-					    SCSI_IOCTL_DATA_UNSPECIFIED, NULL, 0);
+			if (chunk > chunkCap)
+				chunk = chunkCap;
+			flag = (chunk < len) ? SCSILINK_TX_CHUNK_FLAG
+					     : SCSILINK_SEND_FLAG;
+
+			daynaport_cdb6(cdb, SCSILINK_CMD_SEND, (int)chunk, flag);
+			if (!NT_SUCCESS(DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_OUT,
+						    dc->Tbuf + off, chunk))) {
+				if (flag == SCSILINK_TX_CHUNK_FLAG) {
+					/* abort the partial chain with a zero-length WRITE */
+					daynaport_cdb6(cdb, SCSILINK_CMD_SEND, 0,
+						       SCSILINK_SEND_FLAG);
+					DaynaFnScsi(dc, cdb,
+						    SCSI_IOCTL_DATA_UNSPECIFIED, NULL, 0);
+				}
+				return STATUS_IO_DEVICE_ERROR;
 			}
-			return STATUS_IO_DEVICE_ERROR;
+			off += chunk;
+			len -= chunk;
 		}
-		off += chunk;
-		len -= chunk;
 	}
 	return STATUS_SUCCESS;
 }
@@ -317,12 +468,26 @@ static NTSTATUS DaynaFnProbe(PDEVICE_CONTEXT dc)
 {
 	NTSTATUS status;
 
+	/* Reset the one-shot fault breadcrumbs for this probe cycle. */
+	dc->DiagEnableFailed = FALSE;
+	dc->DiagFirstErrorLogged = FALSE;
+	dc->DiagFirstRxPollLogged = FALSE;
+	dc->DiagFirstXmitLogged = FALSE;
+	dc->DiagFirstChunkedLogged = FALSE;
+	dc->DiagFirstParseErrLogged = FALSE;
+
 	/* ENABLE once, then the ~0.5 s settle, then read the MAC + stats.  The
 	 * 0.5 s wait lives inside DaynaFnEnable. */
 	status = DaynaFnEnable(dc, TRUE);
+	if (DaynaFnTrace(dc, DAYNAFN_DBG_TRACE))
+		DbgPrint("daynaportfn: probe: ENABLE -> 0x%08lx\n", status);
 	if (!NT_SUCCESS(status)) {
+		dc->DiagEnableFailed = TRUE;
 		DaynaFnWaitMs(500);		/* retry after the settle window */
 		status = DaynaFnEnable(dc, TRUE);
+		if (DaynaFnTrace(dc, DAYNAFN_DBG_TRACE))
+			DbgPrint("daynaportfn: probe: ENABLE (retry) -> 0x%08lx\n",
+				 status);
 	}
 	if (!NT_SUCCESS(status)) {
 		DbgPrint("daynaportfn: enable failed 0x%08lx; not ready\n", status);
@@ -331,6 +496,8 @@ static NTSTATUS DaynaFnProbe(PDEVICE_CONTEXT dc)
 	}
 
 	status = DaynaFnReadStats(dc);
+	if (DaynaFnTrace(dc, DAYNAFN_DBG_TRACE))
+		DbgPrint("daynaportfn: probe: RETRIEVE STATS -> 0x%08lx\n", status);
 	if (!NT_SUCCESS(status)) {
 		DbgPrint("daynaportfn: MAC read failed 0x%08lx; not ready\n", status);
 		dc->Ready = FALSE;
@@ -341,7 +508,10 @@ static NTSTATUS DaynaFnProbe(PDEVICE_CONTEXT dc)
 	DbgPrint("daynaportfn: DaynaPORT SCSI/Link, MAC %02x:%02x:%02x:%02x:%02x:%02x%s\n",
 		 dc->MacAddress[0], dc->MacAddress[1], dc->MacAddress[2],
 		 dc->MacAddress[3], dc->MacAddress[4], dc->MacAddress[5],
-		 dc->UsbBridge ? ", USB bridge (chunked RX/TX)" : "");
+		 DaynaFnChunked(dc)
+		     ? (dc->RawBridge ? ", raw bridge (512-byte READ/WRITE)"
+				     : ", USB bridge (chunked RX/TX)")
+		     : "");
 	return STATUS_SUCCESS;
 }
 
@@ -367,6 +537,7 @@ static VOID DaynaFnIoControl(WDFQUEUE Queue, WDFREQUEST Request,
 		memcpy(info->MacAddress, dc->MacAddress, 6);
 		memcpy(info->FwRevision, dc->FwRevision, 8);
 		info->UsbBridge = dc->UsbBridge;
+		info->RawBridge = dc->RawBridge;
 		info->Ready = dc->Ready;
 		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
 						  sizeof(DAYNAFN_INFO));
@@ -487,6 +658,10 @@ static NTSTATUS DaynaFnDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 	dc->Device = device;
 	dc->Target = WdfDeviceGetIoTarget(device);
 	dc->UsbBridge = DaynaFnOnUsb(device);
+	dc->RawBridge = DaynaFnReadRawBridge(Driver);
+	dc->RxReqLen = DaynaFnReadParam(Driver, L"RxReqLen", DAYNAFN_RX_REQ,
+					DAYNAFN_RX_REQ_MIN, DAYNAFN_RBUF_LEN);
+	dc->Debug = DaynaFnReadParam(Driver, L"Debug", 0, 0, 0xFFFFFFFFUL);
 	dc->Ready = FALSE;
 
 	RtlInitUnicodeString(&dosName, DAYNAFN_DOS_NAME);

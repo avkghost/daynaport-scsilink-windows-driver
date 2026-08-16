@@ -33,9 +33,23 @@ DefaultDestDir  = 12
 
 [DaynaPortFn_Install.NT]
 CopyFiles = DaynaPortFn_CopyFiles
+AddReg    = DaynaPortFn_AddReg
 
 [DaynaPortFn_CopyFiles]
 daynaportfn.sys
+
+;; Tunables live in the service Parameters key (read by the driver):
+;;   UsbBridge  = 1  -- reached through a USB MSC bridge (auto-detected too)
+;;   RawBridge  = 1  -- BlueSCSI DaynaPORT raw bridge: 512-byte READ/WRITE
+;;   RxReqLen   = 4096 -- READ(6) request length, clamped to [2048, 16384]
+;;   Debug      = bitmask (1 = per-READ RX stats every 256 reads,
+;;                         2 = Dayna trace + one-shot fault breadcrumbs,
+;;                         4 = per-command CDB/result trace)
+;; Toggle RawBridge after install with regedit / `reg add`.
+[DaynaPortFn_AddReg]
+HKLM, SYSTEM\CurrentControlSet\Services\daynaportfn\Parameters, RawBridge, %REG_DWORD%, 0
+HKLM, SYSTEM\CurrentControlSet\Services\daynaportfn\Parameters, RxReqLen, %REG_DWORD%, 4096
+HKLM, SYSTEM\CurrentControlSet\Services\daynaportfn\Parameters, Debug, %REG_DWORD%, 0
 
 [DaynaPortFn_Install.NT.Services]
 AddService = daynaportfn, 0x00000002, DaynaPortFn_Service
