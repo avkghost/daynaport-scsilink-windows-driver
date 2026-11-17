@@ -50,11 +50,42 @@ is for a USB MSC bridge (WRITE chunks 506, READ requests stay at `RxReqLen`);
 
 ## Status
 
-Win 10/11 and Win 2K/XP builds are complete; NT 4.0 and Win 9x are complete as
-scaffolds.  **Nothing in this repo has been compiled or validated against a
-Windows toolchain or real hardware** — see each directory's README for the
-build steps and per-era verification points (notably the `win9x` ASPI VxD
-service and the `daynaportfn.inf` hardware IDs).
+All four era directories contain source-level driver implementations, but the
+legacy ports have different validation status.  Win2K/XP and NT4 have direct
+SCSI pass-through implementations; Win9x has the NDIS miniport and VxD
+transport skeleton, but its ASPI dispatch is still a stub.  This repository does not include
+reproducible Windows driver build or installation evidence: there are no
+committed driver binaries, catalogs, build logs, or hardware-test records.
+This does not prove that the drivers were never built or installed outside the
+repository.  A CI workflow now runs the host-side protocol-core tests; it does
+not build or install the Windows drivers.  See each directory's README for the
+build steps and per-era verification points.
+
+The current evidence boundary is summarized in
+[`docs/validation-matrix.md`](docs/validation-matrix.md).
+
+The Win 10/11 code now fails RX and statistics requests when the underlying
+SCSI command fails, joins an unreferenced worker thread before error cleanup,
+and uses forward declarations required by modern MSVC C builds.  These are
+source-level fixes only; they do not replace a real WDK build or BlueSCSI test.
+
+Some earlier development may have used MinGW-based DDK headers or tools.  API
+names and declarations available there are not evidence that the same source
+builds with Microsoft's WDK.  WDK compatibility must be confirmed with the
+target WDK version, especially for NDIS, KMDF, SCSI pass-through, VxD, and
+legacy kernel APIs.
+
+The legacy sources now use era-appropriate NDIS initialization, adapter
+registration, packet/buffer pool, and TX completion patterns.  These are
+source-level corrections, not build or hardware-test evidence.
+
+The portable protocol-core tests cover CDB assembly, classic RX parsing, USB
+chunk reassembly, malformed-record handling, and adaptive polling.  Passing
+these tests does not validate NDIS, KMDF, WDK, INF installation, signing, or
+hardware behavior.
+
+For the emulation-side setup and DaynaPORT Processor-device assumptions, see
+the [PiSCSI Dayna Port SCSI Link guide](https://github.com/PiSCSI/piscsi/wiki/Dayna-Port-SCSI-Link).
 
 ## Copyright / Trademarks
 

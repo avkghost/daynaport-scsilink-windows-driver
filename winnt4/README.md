@@ -45,10 +45,23 @@ Same `PollMs`, `Poll0Ms`, `FastHold`, `TxBurst`, `RxReqLen`, `UsbBridge`,
 
 ## Notes / known gaps
 
+* The miniport uses the classic NDIS 4 `InitializeHandler` contract rather
+  than the NDIS 5/6 initialization structures used by newer Windows ports.
+* Adapter registration uses the classic `NdisMSetAttributes` call; do not
+  substitute the NDIS 5 `NdisMSetAttributesEx` form when building with the
+  NT4 DDK.
+* The NT4 OID list intentionally omits the later `OID_GEN_STATISTICS` /
+  `NDIS_STATISTICS` interface; legacy counters remain available through the
+  individual NDIS 4 OIDs.
 * NT4-era SCSI HBAs (e.g. AHA-1542) are slow; keep `RxReqLen` at 4096.
 * USB bridge (BlueSCSI over USB) is out of scope on NT4 (no USB); `UsbBridge`
   is only relevant if some USB-SCSI bridge exposes itself as a SCSI port.
 * The `Ndi\Interfaces` binding uses `UpperRange "ndis3"` (the binding range
   NDIS 4 miniports and NT4 transports actually use on this era).
-* Verified against the `linux-2.0` behavior model; real-hardware validation is
-  on a 90s-era NT4 rig.
+* The implementation follows the `linux-2.0` behavior model; no NT4 build or
+  real-hardware validation record is committed in this repository.
+* TX packets remain owned by the miniport until the worker completes the
+  corresponding SCSI `SEND`; queued packets are failed during halt.
+* `ResetHandler` is intentionally conservative: it does not issue SCSI I/O
+  from the callback.  A production reset path still needs NDIS-version-specific
+  synchronous/asynchronous reset validation.

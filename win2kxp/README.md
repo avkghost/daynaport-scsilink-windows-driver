@@ -11,7 +11,7 @@ NDIS 6/10-11 constraint).  Reuses the shared protocol core
 |------|---------|
 | `scsilink.c` | the driver: NDIS 5.1 miniport + SCSI transport + poll worker |
 | `scsilink.inf` | Class=Net install, root-enumerated `ROOT\SCSILINK` |
-| `sources` | `build.exe` project (works with XP DDK 3790 and WDK 7/7.1) |
+| `sources` | `build.exe` project intended for XP DDK 3790 and WDK 7/7.1 |
 
 ## How it differs from the Win 10/11 build
 
@@ -67,6 +67,10 @@ mirroring the linux-2.4 module parameters):
 
 ## Notes / known gaps
 
+* The miniport uses the classic NDIS 5 `InitializeHandler` contract
+  (`OpenErrorStatus`, selected medium, medium array, adapter handle and
+  wrapper configuration context).  It must not be confused with the NDIS 6
+  `PNDIS_MINIPORT_INIT_PARAMETERS` callback used by the Windows 10/11 port.
 * SPTD needs NT 4.0 SP5 or later if you ever back-port this to NT4 — see
   `..\winnt4`.
 * SCSI errors: after 10 consecutive failed READs the driver drops the link,
@@ -75,3 +79,10 @@ mirroring the linux-2.4 module parameters):
 * OID stats are the generic 802.3 set; the DaynaPORT's three hardware counters
   are only used for the MAC (first 6 bytes of RETRIEVE STATS), like the Linux
   driver.
+* TX packets remain owned by the miniport until the worker completes the
+  corresponding SCSI `SEND`; queued packets are failed during halt.
+* `ResetHandler` is intentionally conservative: it does not issue SCSI I/O
+  from the callback.  A production reset path still needs NDIS-version-specific
+  synchronous/asynchronous reset validation.
+* The INF contains both the undecorated model section for x86-era systems and
+  the `NTamd64` section for x64 installation; verify with the target setup API.

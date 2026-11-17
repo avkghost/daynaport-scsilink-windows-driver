@@ -43,16 +43,54 @@ Requires Windows 10/11 + Visual Studio with the Windows Driver Kit (WDK,
 2. Build `Release | x64`.  Output lands in
    `daynaportfn\x64\Release\` and `daynaportnd\x64\Release\`.
 
-No Linux toolchain can build this tree; do it on a Windows box.
+3. Create and sign the driver-package catalogs before installation.  The INF
+   files reference `daynaportfn.cat` and `daynaportnd.cat`, but catalogs are
+   intentionally not committed.  Use the WDK `Inf2Cat`/`SignTool` workflow
+   appropriate for the target Windows version.  Test signing permits local
+   development; it is not a production-signing solution.  The package should
+   still have a catalog: enabling test mode alone does not make every
+   catalog-less INF package installable.
+
+No Linux toolchain can build this tree; do it on a Windows box.  The project
+files describe the intended Visual Studio/WDK configuration.  For the overall
+evidence status, including possible builds performed outside this repository,
+see the root README.  A previous build may have used MinGW-based DDK headers
+or tools; that does not establish compatibility with Microsoft's WDK.  Verify
+every NDIS/KMDF and SCSI pass-through symbol against the exact WDK version used
+for the build.
 
 ## Installing
 
-### 1. Test signing (if drivers are not signed)
+### 1. Build a test-signed package
 
 ```bat
 bcdedit /set testsigning on
 :: reboot
+
+:: Run from the directory containing each INF and matching SYS
+inf2cat /driver:C:\drivers\daynaportfn /os:10_X64
+inf2cat /driver:C:\drivers\daynaportnd /os:10_X64
+
+:: Create a development certificate once, then trust it on the test VM
+powershell -c "$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=DaynaPORT Dev Test' -CertStoreLocation Cert:\CurrentUser\My; Export-Certificate -Cert $c -FilePath C:\drivers\daynaport-test.cer"
+certutil -addstore Root C:\drivers\daynaport-test.cer
+certutil -addstore TrustedPublisher C:\drivers\daynaport-test.cer
+
+signtool sign /fd sha256 /n "DaynaPORT Dev Test" C:\drivers\daynaportfn\daynaportfn.sys
+signtool sign /fd sha256 /n "DaynaPORT Dev Test" C:\drivers\daynaportfn\daynaportfn.cat
+signtool sign /fd sha256 /n "DaynaPORT Dev Test" C:\drivers\daynaportnd\daynaportnd.sys
+signtool sign /fd sha256 /n "DaynaPORT Dev Test" C:\drivers\daynaportnd\daynaportnd.cat
 ```
+
+`inf2cat` and `signtool` are supplied with the WDK/Windows SDK.  Use the
+exact OS target supported by the installed WDK; the command above is an x64
+Windows 10/11 example.  If the driver package was previously staged, remove
+the old package or bump `DriverVer` before retesting so Driver Store caching
+does not hide the new binary.
+
+For a one-boot experiment, the **Disable driver signature enforcement** boot
+option can be used instead of persistent test mode.  It does not replace a
+catalog and does not prove that normal installation will work.
 
 ### 2. Companion function driver
 
@@ -64,8 +102,11 @@ ahead of time across BlueSCSI/ZuluSCSI/PiSCSI.  Find the real IDs first:
   *Details* -> *Hardware Ids*.
 
 `daynaportfn.inf` lists several candidate IDs (`SCSI\Processor&Ven_Dayna...`
-through the generic `SCSI\Processor`).  If the real ID is not listed, append
-it to `[DaynaPortDevices.NTamd64]` and rebuild/restore.  Then:
+plus the generic `SCSI\Processor`, which some PiSCSI/BlueSCSI configurations
+expose).  Because the generic match can also match unrelated SCSI Processor
+devices, confirm the node's INQUIRY vendor/product before installing.  If the
+real ID is not listed, append it to `[DaynaPortDevices.NTamd64]` and rebuild/
+restore.  Then:
 
 ```bat
 pnputil /add-driver daynaportfn.inf /install
@@ -85,6 +126,14 @@ A new NIC ("DaynaPORT SCSI/Link Ethernet Adapter") appears in `ncpa.cpl`.
 Set an IP on it and ping across the Wi-Fi bridge.  The miniport discovers
 `\Device\DaynaPortFn` at init; if the companion device is not attached it
 logs and stays down.
+
+If installation fails, inspect `C:\Windows\INF\setupapi.dev.log` from the
+bottom of the file for the latest device-install block.  Check the catalog
+signature, matching hardware ID, service name, and whether Driver Store is
+serving an older staged package before interpreting a runtime driver error.
+
+The NDIS INF lets NetSetup create the adapter instance and its
+`NetCfgInstanceId`; it does not hard-code a class-key instance name.
 
 ## Registry tunables
 
@@ -113,6 +162,11 @@ Companion tunables under
 * **BlueSCSI V2 is the primary target.**  It must already be joined to a Wi-Fi
   network (its HTTP config page), then the DaynaPORT "boot" via that bridge.
   Firmware 2.0f.
+* **PiSCSI:** attach the `scdp` device and select the host interface according
+  to the PiSCSI guide, for example `scsictl -i 6 -c attach -t scdp
+  interface=eth0`.  Confirm that the Windows-side SCSI node reports the
+  expected DaynaPORT Processor identity before installing the generic INF
+  match.
 * **USB bridge:** when the BlueSCSI is reached over USB, transfers are chunked
   (flag `0x20`, ≤506-byte TX chunks, one record per READ).  `daynaport.h`
   handles this; expect lower throughput than native SCSI.
@@ -139,6 +193,10 @@ Companion tunables under
   counters: frames/collisions indicate traffic, not link).
 * If RX shows nothing, check the DaynaPORT ENABLE state and the inbound ring
   (BlueSCSI holds 20 packets).
+* The NDIS packet filter is applied in software by the miniport. Directed,
+  broadcast, configured multicast, all-multicast, promiscuous, and all-local
+  modes are accepted according to `OID_GEN_CURRENT_PACKET_FILTER`; frames
+  rejected by that filter are counted as receive discards.
 
 ## Known gaps / TODO
 
@@ -147,4 +205,14 @@ Companion tunables under
 * `DaynaFnOnUsb()` marker detection is heuristic — confirm on a real USB
   BlueSCSI capture.
 * No crashdump/ETW instrumentation yet.
-* Legacy Windows (9x/NT) would mirror `linux-2.0`/`linux-2.4` — not planned.
+* RX takes a spin-locked snapshot of packet-filter, current-address and
+  multicast state before applying the software filter.  Validate the complete
+  OID/RX interaction under the WDK/NDIS verifier.
+* The source fixes in this repository still require a Windows WDK build and
+  an installation test before the driver can be called validated.
+* Validation should use a PiSCSI/BlueSCSI configuration that exposes a
+  DaynaPORT Processor device; see the [PiSCSI Dayna Port SCSI Link guide](https://github.com/PiSCSI/piscsi/wiki/Dayna-Port-SCSI-Link).
+* Legacy Windows ports (9x/NT) are present as separate experimental targets;
+  they are not covered by this Win10/11 build and still require era-specific
+  DDK builds and hardware validation.  Win9x additionally has an unwired ASPI
+  dispatch stub, documented in `../win9x/README.md`.

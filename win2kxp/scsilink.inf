@@ -37,6 +37,9 @@ scsilink.ndi.CopyFiles = 12
 [Manufacturer]
 %ProviderName% = DaynaPortDevices, NTamd64
 
+[DaynaPortDevices]
+%DeviceDesc% = scsilink.ndi, ROOT\SCSILINK
+
 [DaynaPortDevices.NTamd64]
 %DeviceDesc% = scsilink.ndi, ROOT\SCSILINK
 

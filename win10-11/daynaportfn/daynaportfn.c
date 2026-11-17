@@ -32,8 +32,6 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <ntddscsi.h>
-#include <string.h>
-
 #include "daynaport.h"		/* shared DaynaPORT protocol defs + RX parser */
 #include "daynafnapi.h"		/* inter-driver IOCTL interface */
 
@@ -108,6 +106,7 @@ static NTSTATUS DaynaFnScsi(PDEVICE_CONTEXT dc, const UCHAR *cdb, UCHAR dir,
 	NTSTATUS status;
 
 	RtlZeroMemory(&sptd, sizeof(sptd));
+	RtlZeroMemory(&iosb, sizeof(iosb));
 	sptd.Length = sizeof(sptd);
 	/* 0xFF = "unknown"; the port resolves our own target from the device */
 	sptd.PathId = 0xFF;
@@ -118,7 +117,7 @@ static NTSTATUS DaynaFnScsi(PDEVICE_CONTEXT dc, const UCHAR *cdb, UCHAR dir,
 	sptd.DataTransferLength = len;
 	sptd.TimeOutValue = DAYNAFN_TIMEOUT;
 	sptd.DataBuffer = buf;
-	memcpy(sptd.Cdb, cdb, 6);
+	RtlCopyMemory(sptd.Cdb, cdb, 6);
 
 	/* METHOD_BUFFERED: pass the SPTD as both input and output so the port's
 	 * ScsiStatus/byte-count writes come back to us. */
@@ -242,7 +241,7 @@ static NTSTATUS DaynaFnReadStats(PDEVICE_CONTEXT dc)
 			     SCSILINK_STATS_LEN);
 	if (!NT_SUCCESS(status))
 		return status;
-	memcpy(dc->MacAddress, dc->Rbuf, 6);
+	RtlCopyMemory(dc->MacAddress, dc->Rbuf, 6);
 	return STATUS_SUCCESS;
 }
 
@@ -272,7 +271,7 @@ static void DaynaFnAppendFrame(void *ctx, const unsigned char *frame, int len)
 	}
 	*(PULONG)(r->dst + r->used) = (ULONG)len;
 	r->used += sizeof(ULONG);
-	memcpy(r->dst + r->used, frame, (ULONG)len);
+	RtlCopyMemory(r->dst + r->used, frame, (ULONG)len);
 	r->used += (ULONG)len;
 	if (!(frame[0] & 0x01))		/* group bit clear -> unicast (for us) */
 		r->unicast++;
@@ -286,7 +285,7 @@ static ULONG DaynaFnRxPoll(PDEVICE_CONTEXT dc, RX_RESULT *res)
 	int unicast = 0;
 	ULONG reads = 0;
 
-	memset(dc->Rbuf, 0, DAYNAFN_RBUF_LEN);
+	RtlZeroMemory(dc->Rbuf, DAYNAFN_RBUF_LEN);
 
 	if (DaynaFnChunked(dc)) {
 		ULONG req = DaynaFnRxReq(dc);
@@ -300,9 +299,19 @@ static ULONG DaynaFnRxPoll(PDEVICE_CONTEXT dc, RX_RESULT *res)
 
 			daynaport_cdb6(cdb, SCSILINK_CMD_RECV, (int)req,
 				       SCSILINK_RECV_FLAG);
-			DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_IN, dc->Rbuf,
-				    DAYNAFN_RBUF_LEN);
 			reads++;
+			/* The backing buffer is larger so the parser can use a zeroed tail,
+			 * but the SPTD transfer length must match the READ(6) allocation
+			 * length.  RawBridge therefore uses 512 here, while the normal and
+			 * USB-bridge paths use the configured request length. */
+			if (!NT_SUCCESS(DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_IN,
+					    dc->Rbuf, req))) {
+				/* Do not interpret a failed READ as an empty poll, and do
+				 * not carry a partial frame into the next poll. */
+				errors++;
+				dc->ReasmLen = 0;
+				break;
+			}
 			rc = daynaport_rx_chunk(dc->Rbuf, DAYNAFN_RBUF_LEN,
 						dc->Reasm, SCSILINK_RX_MAXREC,
 						&dc->ReasmLen,
@@ -324,12 +333,15 @@ static ULONG DaynaFnRxPoll(PDEVICE_CONTEXT dc, RX_RESULT *res)
 	} else {
 		daynaport_cdb6(cdb, SCSILINK_CMD_RECV, (int)dc->RxReqLen,
 			       SCSILINK_RECV_FLAG);
-		DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_IN, dc->Rbuf,
-			    DAYNAFN_RBUF_LEN);
 		reads = 1;
-		got = daynaport_rx_parse(dc->Rbuf, DAYNAFN_RBUF_LEN,
-					 DaynaFnAppendFrame, res,
-					 &errors, &unicast, NULL);
+		if (NT_SUCCESS(DaynaFnScsi(dc, cdb, SCSI_IOCTL_DATA_IN,
+					   dc->Rbuf, dc->RxReqLen))) {
+			got = daynaport_rx_parse(dc->Rbuf, DAYNAFN_RBUF_LEN,
+						 DaynaFnAppendFrame, res,
+						 &errors, &unicast, NULL);
+		} else {
+			errors++;
+		}
 	}
 
 	/* One-shot "first RX poll after a failed ENABLE" breadcrumb (linux
@@ -383,7 +395,7 @@ static NTSTATUS DaynaFnTxOne(PDEVICE_CONTEXT dc, ULONG len)
 	if (len > SCSILINK_MAXFRAME)
 		len = SCSILINK_MAXFRAME;
 	if (len < SCSILINK_MINFRAME) {
-		memset(dc->Tbuf + len, 0, SCSILINK_MINFRAME - len);
+		RtlZeroMemory(dc->Tbuf + len, SCSILINK_MINFRAME - len);
 		len = SCSILINK_MINFRAME;
 	}
 
@@ -428,6 +440,29 @@ static NTSTATUS DaynaFnTxOne(PDEVICE_CONTEXT dc, ULONG len)
  *  USB-bridge detection
  * ----------------------------------------------------------------------- */
 
+/* Keep the kernel driver independent of the user-mode CRT. */
+static BOOLEAN DaynaFnContainsWide(const WCHAR *text, const WCHAR *needle)
+{
+	const WCHAR *p;
+	const WCHAR *q;
+
+	if (*needle == L'\0')
+		return TRUE;
+	for (p = text; *p != L'\0'; p++) {
+		q = needle;
+		while (*p != L'\0' && *q != L'\0' && *p == *q) {
+			p++;
+			q++;
+		}
+		if (*q == L'\0')
+			return TRUE;
+		/* The inner loop advances p; restart at the next character after
+		 * the original candidate rather than skipping possible matches. */
+		p -= (q - needle);
+	}
+	return FALSE;
+}
+
 /*
  * Best-effort: walk down our device stack and look for a USB storage marker
  * (the DaynaPORT reached through a USB SCSI bridge, e.g. BlueSCSI's MSC target,
@@ -439,6 +474,7 @@ static NTSTATUS DaynaFnTxOne(PDEVICE_CONTEXT dc, ULONG len)
 static BOOLEAN DaynaFnOnUsb(WDFDEVICE device)
 {
 	PDEVICE_OBJECT obj = WdfDeviceWdmGetDeviceObject(device);
+	PDEVICE_OBJECT held = NULL;
 	ULONG i;
 
 	for (i = 0; i < 8; i++) {
@@ -449,22 +485,34 @@ static BOOLEAN DaynaFnOnUsb(WDFDEVICE device)
 		NTSTATUS status;
 
 		lower = IoGetLowerDeviceObject(obj);
-		if (lower == NULL)
+		if (lower == NULL) {
+			if (held != NULL)
+				ObDereferenceObject(held);
 			break;
+		}
+		if (held != NULL) {
+			ObDereferenceObject(held);
+			held = NULL;
+		}
 		pdo = IoGetAttachedDevice(lower);	/* bottom of that stack */
 		if (pdo != NULL) {
+			RtlZeroMemory(id, sizeof(id));
 			status = IoGetDeviceProperty(pdo, DevicePropertyHardwareID,
-						     sizeof(id), id, &len);
+						     sizeof(id) - sizeof(id[0]), id, &len);
+			id[(sizeof(id) / sizeof(id[0])) - 1] = L'\0';
 			if (NT_SUCCESS(status) &&
-			    (wcsstr(id, L"USBSTOR") != NULL ||
-			     wcsstr(id, L"USB\\") != NULL ||
-			     wcsstr(id, L"usb") != NULL)) {
+			    (DaynaFnContainsWide(id, L"USBSTOR") ||
+			     DaynaFnContainsWide(id, L"USB\\") ||
+			     DaynaFnContainsWide(id, L"usb"))) {
 				ObDereferenceObject(lower);
 				return TRUE;
 			}
 		}
+		held = lower;
 		obj = lower;
 	}
+	if (held != NULL)
+		ObDereferenceObject(held);
 	return FALSE;
 }
 
@@ -542,8 +590,8 @@ static VOID DaynaFnIoControl(WDFQUEUE Queue, WDFREQUEST Request,
 			break;
 		info = (PDAYNAFN_INFO)out;
 		RtlZeroMemory(info, sizeof(DAYNAFN_INFO));
-		memcpy(info->MacAddress, dc->MacAddress, 6);
-		memcpy(info->FwRevision, dc->FwRevision, 8);
+		RtlCopyMemory(info->MacAddress, dc->MacAddress, 6);
+		RtlCopyMemory(info->FwRevision, dc->FwRevision, 8);
 		info->UsbBridge = dc->UsbBridge;
 		info->RawBridge = dc->RawBridge;
 		info->Ready = dc->Ready;
@@ -608,7 +656,7 @@ static VOID DaynaFnIoControl(WDFQUEUE Queue, WDFREQUEST Request,
 			status = STATUS_INVALID_PARAMETER;
 			break;
 		}
-		memcpy(dc->Tbuf, wr->Frame, wr->Length);
+		RtlCopyMemory(dc->Tbuf, wr->Frame, wr->Length);
 		status = DaynaFnTxOne(dc, wr->Length);
 		WdfRequestCompleteWithInformation(Request, status, 0);
 		return;
@@ -622,7 +670,9 @@ static VOID DaynaFnIoControl(WDFQUEUE Queue, WDFREQUEST Request,
 				sizeof(DAYNAFN_STATS), &out, &olen);
 		if (!NT_SUCCESS(status))
 			break;
-		DaynaFnReadStats(dc);	/* refresh device counters (may fail; keep old) */
+		status = DaynaFnReadStats(dc);
+		if (!NT_SUCCESS(status))
+			break;
 		st = (PDAYNAFN_STATS)out;
 		/* counters are little-endian at Rbuf[6..17] */
 		st->Alignment = *(PULONG)(dc->Rbuf + 6);

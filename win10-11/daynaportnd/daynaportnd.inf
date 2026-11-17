@@ -42,6 +42,7 @@ daynaportnd_CopyFiles  = 12
 
 [daynaportnd_Install.NT]
 CopyFiles = daynaportnd_CopyFiles
+AddReg = daynaportnd_NdiReg
 
 [daynaportnd_CopyFiles]
 daynaportnd.sys
@@ -56,22 +57,16 @@ StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %12%\daynaportnd.sys
 
-;; NDIS miniports need the NetCfg/NetSetup handling so the adapter is
-;; manageable from ncpa.cpl.
-[daynaportnd_Install.NT.Net]
-AddReg = daynaportnd_NetReg
-
-[daynaportnd_Install.NT.NeedsRegistry]
-AddReg = daynaportnd_NetReg
-
-[daynaportnd_NetReg]
-HKLM, "SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\%DaynaNetInstance%", "NetCfgInstanceId", 0, "%DaynaNetInstance%"
-HKLM, "SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\%DaynaNetInstance%", "DriverDesc", 0, %DeviceDesc%
-HKLM, "SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\%DaynaNetInstance%", "Characteristics", 0x10001, 0x34
+;; Let NetSetup create the adapter instance and NetCfgInstanceId.  A fixed
+;; empty instance name writes to an invalid/ambiguous class key and prevents
+;; reliable root-enumerated installation.
+[daynaportnd_NdiReg]
+HKR, Ndi, Service, 0, "daynaportnd"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis6"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
 
 [Strings]
 ProviderName    = "DaynaPORT"
 DeviceDesc      = "DaynaPORT SCSI/Link Ethernet Adapter"
 ServiceDesc     = "DaynaPORT SCSI/Link NDIS 6 Miniport"
 DiskName        = "DaynaPORT SCSI/Link driver disk"
-DaynaNetInstance = ""

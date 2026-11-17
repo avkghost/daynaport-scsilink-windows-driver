@@ -35,8 +35,8 @@ daynasc.CopyFiles     = 11
 %DeviceDesc% = scsilink.ndi
 
 [scsilink.ndi]
-CopyFiles = scsilink.ndi.CopyFiles
-AddReg    = scsilink.ndi.AddReg
+CopyFiles = scsilink.ndi.CopyFiles, daynasc.CopyFiles
+AddReg    = scsilink.ndi.AddReg, daynasc.AddReg
 
 [scsilink.ndi.CopyFiles]
 scsilink.sys

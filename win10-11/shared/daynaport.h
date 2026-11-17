@@ -36,7 +36,7 @@
 #define SCSILINK_SEND_FLAG	0x00	/* cdb[5] for WRITE: raw frame format */
 
 /* SCSI INQUIRY identity of a DaynaPORT SCSI/Link: a TYPE_PROCESSOR device whose
- * vendor/product strings match these.  Drivers do the type check and the memcmp
+ * vendor/product strings match these.  Drivers do the fixed-width comparison
  * themselves (the scsi_device struct differs across kernels); centralizing the
  * strings lets the match lengths come from the literals instead of magic numbers
  * (memcmp <string> with sizeof(SCSILINK_VENDOR) - 1, etc.). */
@@ -97,6 +97,14 @@ static void daynaport_cdb6(unsigned char *cdb, unsigned char op,
  * the caller can recover its per-interface state.
  */
 typedef void (*daynaport_deliver_fn)(void *ctx, const unsigned char *frame, int len);
+
+/* Keep the protocol core independent of a particular kernel C runtime. */
+static void daynaport_copy_bytes(unsigned char *dst,
+				 const unsigned char *src, int len)
+{
+	while (len-- > 0)
+		*dst++ = *src++;
+}
 
 /* Optional debug result for a malformed READ(6) record.  The parser keeps
  * running exactly as before; callers may pass this to capture the first bad
@@ -210,6 +218,8 @@ enum daynaport_chunk_rc {
  *               handed to daynaport_rx_parse().
  *   reasm/reasm_cap
  *               reassembly buffer and its capacity (use SCSILINK_RX_MAXREC).
+ *               The reassembly buffer must not overlap buf: the core uses a
+ *               simple forward byte copy suitable for the legacy toolchains.
  *   reasm_len   bytes accumulated so far; must be 0 when starting a fresh frame.
  *   deliver/ctx per-frame callback, invoked once when the final chunk arrives.
  *   errors      if non-NULL, incremented on a garbled/overlong frame (reassembly
@@ -250,7 +260,7 @@ static enum daynaport_chunk_rc daynaport_rx_chunk(
 		return DAYNAPORT_CHUNK_ERROR;
 	}
 
-	memcpy(reasm + *reasm_len, p, len);
+	daynaport_copy_bytes(reasm + *reasm_len, p, len);
 	*reasm_len += len;
 
 	/* Chunk flag lives in the last of the four flag bytes (record byte 5). */

@@ -68,11 +68,12 @@ typedef struct _DAYNA_ADAPTER {
 	ULONG		Debug;		/* debug bitmask (daynaportnd\Parameters) */
 	UCHAR		*IoctlBuf;	/* 16 KB READ result buffer */
 	UCHAR		*TxBuf;		/* write-request assembly buffer */
+	UCHAR		*StatsBuf;	/* OID statistics request buffer */
 	NDIS_HANDLE	NblPool;	/* RX NET_BUFFER_LIST pool */
 	DAYNAFN_INFO	Info;		/* MAC, usb_bridge, ready */
 	UCHAR		CurrentAddress[6];	/* set-MAC override (OID_802_3_CURRENT_ADDRESS) */
 	BOOLEAN		AddressOverride;
-	ULONG		RxOk, RxErr, RxBytes, RxNoBuffer;
+	ULONG		RxOk, RxErr, RxBytes, RxNoBuffer, RxDiscard;
 	ULONG		TxOk, TxErr, TxBytes;
 	ULONG		StatsAlignment, StatsCrc, StatsLost;
 	UCHAR		Multicast[DAYNA_MAX_MCAST][6];
@@ -80,6 +81,13 @@ typedef struct _DAYNA_ADAPTER {
 } DAYNA_ADAPTER, *PDAYNA_ADAPTER;
 
 static NDIS_HANDLE DaynaDriverHandle = NULL;
+
+/* Forward declarations keep the source valid for modern MSVC C builds. */
+static VOID DaynaIndicateFrame(PDAYNA_ADAPTER a, PUCHAR frame, ULONG len);
+static BOOLEAN DaynaAcceptFrame(PDAYNA_ADAPTER a, PUCHAR frame, ULONG len);
+static VOID DaynaSetLink(PDAYNA_ADAPTER a, BOOLEAN up);
+static VOID DaynaReadTunables(PDAYNA_ADAPTER a);
+static VOID DaynaCleanup(PDAYNA_ADAPTER a, BOOLEAN freeAdapter);
 
 /* ----------------------------------------------------------------------- *
  *  Companion transport
@@ -168,8 +176,14 @@ static ULONG DaynaCopyNetBuffer(PNET_BUFFER nb, PUCHAR dst, ULONG cap)
 	if (total > cap)
 		return 0;
 	while (mdl != NULL && copied < total) {
-		ULONG len = MmGetMdlByteCount(mdl) - offset;
+		ULONG mdlBytes = MmGetMdlByteCount(mdl);
+		ULONG len;
 		PUCHAR src;
+
+		/* A stale or malformed current offset must not underflow the length. */
+		if (offset > mdlBytes)
+			return 0;
+		len = mdlBytes - offset;
 
 		if (len > total - copied)
 			len = total - copied;
@@ -271,14 +285,70 @@ static BOOLEAN DaynaRxPoll(PDAYNA_ADAPTER a)
 			p += len;
 			continue;
 		}
+		if (!DaynaAcceptFrame(a, p, len)) {
+			a->RxDiscard++;
+			p += len;
+			continue;
+		}
 		DaynaIndicateFrame(a, p, len);
 		got = TRUE;
 		p += len;
 	}
 
 	a->RxErr += hdr->Errors;
+	a->RxDiscard += hdr->Dropped;
 	a->LastUcast = (LONG)hdr->Unicast;
 	return got;
+}
+
+/* Apply the NDIS receive filter in software.  The DaynaPORT protocol returns
+ * frames to the host without a programmable Ethernet filter, so advertising
+ * packet-filter capabilities without enforcing them would leak unrelated
+ * traffic to the Windows stack. */
+static BOOLEAN DaynaAcceptFrame(PDAYNA_ADAPTER a, PUCHAR frame, ULONG len)
+{
+	PUCHAR dst;
+	UCHAR address[6];
+	UCHAR multicast[DAYNA_MAX_MCAST][6];
+	ULONG filter;
+	ULONG multicastCount;
+	ULONG i;
+
+	if (len < 6)
+		return FALSE;
+	NdisAcquireSpinLock(&a->TxLock);
+	filter = a->PacketFilter;
+	RtlCopyMemory(address, a->AddressOverride ? a->CurrentAddress
+								: a->Info.MacAddress, 6);
+	multicastCount = a->MulticastCount;
+	if (multicastCount > DAYNA_MAX_MCAST)
+		multicastCount = DAYNA_MAX_MCAST;
+	if (multicastCount != 0)
+		RtlCopyMemory(multicast, a->Multicast, multicastCount * 6);
+	NdisReleaseSpinLock(&a->TxLock);
+	if (filter == 0)
+		return FALSE;
+	dst = frame;
+	if (filter & NDIS_PACKET_TYPE_PROMISCUOUS)
+		return TRUE;
+	if (filter & NDIS_PACKET_TYPE_ALL_LOCAL)
+		return TRUE;
+	if (RtlCompareMemory(dst, address, 6) == 6)
+		return (filter & NDIS_PACKET_TYPE_DIRECTED) != 0;
+	if (dst[0] == 0xff && dst[1] == 0xff && dst[2] == 0xff &&
+	    dst[3] == 0xff && dst[4] == 0xff && dst[5] == 0xff)
+		return (filter & NDIS_PACKET_TYPE_BROADCAST) != 0;
+	if ((dst[0] & 1) == 0)
+		return FALSE;
+	if (filter & NDIS_PACKET_TYPE_ALL_MULTICAST)
+		return TRUE;
+	if ((filter & NDIS_PACKET_TYPE_MULTICAST) == 0)
+		return FALSE;
+	for (i = 0; i < multicastCount; i++) {
+		if (RtlCompareMemory(multicast[i], dst, 6) == 6)
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static VOID DaynaIndicateFrame(PDAYNA_ADAPTER a, PUCHAR frame, ULONG len)
@@ -400,7 +470,10 @@ static NDIS_STATUS MpInitialize(NDIS_HANDLE MiniportAdapterHandle,
 	a->TxBuf = NdisAllocateMemoryWithTagPriority(MiniportAdapterHandle,
 						sizeof(DAYNAFN_WRITE),
 						DAYNA_POOL_TAG, NonPagedPoolNx);
-	if (a->IoctlBuf == NULL || a->TxBuf == NULL) {
+	a->StatsBuf = NdisAllocateMemoryWithTagPriority(MiniportAdapterHandle,
+						sizeof(DAYNAFN_STATS),
+						DAYNA_POOL_TAG, NonPagedPoolNx);
+	if (a->IoctlBuf == NULL || a->TxBuf == NULL || a->StatsBuf == NULL) {
 		status = NDIS_STATUS_RESOURCES;
 		goto fail;
 	}
@@ -507,10 +580,17 @@ static NDIS_STATUS MpInitialize(NDIS_HANDLE MiniportAdapterHandle,
 					   (PVOID *)&a->ThreadObj, NULL);
 	if (!NT_SUCCESS(status)) {
 		a->ThreadObj = NULL;
+		/* The handle is still valid, but there is no referenced thread object
+		 * for the normal halt path to wait on.  Stop and join the worker before
+		 * the failure cleanup releases its context. */
+		a->Terminate = TRUE;
+		KeSetEvent(&a->WakeEvent, 0, FALSE);
+		ZwWaitForSingleObject(a->Thread, FALSE, NULL);
+		ZwClose(a->Thread);
+		a->Thread = NULL;
 		goto fail;
 	}
 
-	a->LinkUp = TRUE;
 	DaynaSetLink(a, TRUE);
 	DbgPrint("daynaportnd: DaynaPORT SCSI/Link, MAC "
 		 "%02x:%02x:%02x:%02x:%02x:%02x%s\n",
@@ -703,7 +783,7 @@ static VOID DaynaRefreshStats(PDAYNA_ADAPTER a)
 	ULONG bytesOut = 0;
 	NTSTATUS status;
 
-	st = (PDAYNAFN_STATS)a->TxBuf;		/* spare buffer is fine for this */
+	st = (PDAYNAFN_STATS)a->StatsBuf;
 	status = DaynaSendIoctl(a, IOCTL_DAYNAFN_STATS, NULL, 0,
 				st, sizeof(DAYNAFN_STATS), &bytesOut);
 	if (NT_SUCCESS(status) && bytesOut == sizeof(DAYNAFN_STATS)) {
@@ -819,7 +899,7 @@ static NDIS_STATUS MpQueryOid(PDAYNA_ADAPTER a, PNDIS_OID_REQUEST req)
 		break;
 	case OID_GEN_RCV_DISCARDS:
 	case OID_GEN_RCV_PDU_ERRORS:
-		DAYNA_QUERY_RETURN(ULONG, 0);
+		DAYNA_QUERY_RETURN(ULONG, a->RxDiscard);
 		break;
 	case OID_GEN_XMIT_OK:
 		DAYNA_QUERY_RETURN(ULONG, a->TxOk);
@@ -939,7 +1019,14 @@ static NDIS_STATUS MpSetOid(PDAYNA_ADAPTER a, PNDIS_OID_REQUEST req)
 	case OID_GEN_CURRENT_PACKET_FILTER:
 		if (len < sizeof(ULONG))
 			return NDIS_STATUS_INVALID_LENGTH;
+		if (*(PULONG)buf & ~(NDIS_PACKET_TYPE_DIRECTED |
+				NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_MULTICAST |
+				NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_PROMISCUOUS |
+				NDIS_PACKET_TYPE_ALL_LOCAL))
+			return NDIS_STATUS_NOT_SUPPORTED;
+		NdisAcquireSpinLock(&a->TxLock);
 		a->PacketFilter = *(PULONG)buf;
+		NdisReleaseSpinLock(&a->TxLock);
 		return NDIS_STATUS_SUCCESS;
 	case OID_802_3_CURRENT_ADDRESS:
 		/* Host-side MAC override (linux ndo_set_mac_address /
@@ -947,30 +1034,37 @@ static NDIS_STATUS MpSetOid(PDAYNA_ADAPTER a, PNDIS_OID_REQUEST req)
 		 * OID_802_3_PERMANENT_ADDRESS. */
 		if (len < 6)
 			return NDIS_STATUS_INVALID_LENGTH;
+		NdisAcquireSpinLock(&a->TxLock);
 		RtlCopyMemory(a->CurrentAddress, buf, 6);
 		a->AddressOverride = TRUE;
+		NdisReleaseSpinLock(&a->TxLock);
 		return NDIS_STATUS_SUCCESS;
 	case OID_802_3_MULTICAST_LIST: {
 		ULONG n = len / 6;
 
 		if (n > DAYNA_MAX_MCAST)
 			return NDIS_STATUS_INVALID_LENGTH;
+		NdisAcquireSpinLock(&a->TxLock);
 		if (n > 0)
 			RtlCopyMemory(a->Multicast, buf, n * 6);
 		a->MulticastCount = n;
+		NdisReleaseSpinLock(&a->TxLock);
 		return NDIS_STATUS_SUCCESS;
 	}
 	case OID_802_3_ADD_MULTICAST_ADDRESS:
 		if (len < 6)
 			return NDIS_STATUS_INVALID_LENGTH;
+		NdisAcquireSpinLock(&a->TxLock);
 		if (a->MulticastCount < DAYNA_MAX_MCAST) {
 			RtlCopyMemory(a->Multicast[a->MulticastCount], buf, 6);
 			a->MulticastCount++;
 		}
+		NdisReleaseSpinLock(&a->TxLock);
 		return NDIS_STATUS_SUCCESS;
 	case OID_802_3_DELETE_MULTICAST_ADDRESS:
 		if (len < 6)
 			return NDIS_STATUS_INVALID_LENGTH;
+		NdisAcquireSpinLock(&a->TxLock);
 		for (i = 0; i < a->MulticastCount; i++) {
 			if (RtlCompareMemory(a->Multicast[i], buf, 6) == 6) {
 				if (i + 1 < a->MulticastCount)
@@ -981,6 +1075,7 @@ static NDIS_STATUS MpSetOid(PDAYNA_ADAPTER a, PNDIS_OID_REQUEST req)
 				break;
 			}
 		}
+		NdisReleaseSpinLock(&a->TxLock);
 		return NDIS_STATUS_SUCCESS;
 	case OID_PNP_SET_POWER: {
 		NDIS_DEVICE_POWER_STATE state;
@@ -1116,6 +1211,10 @@ static VOID DaynaCleanup(PDAYNA_ADAPTER a, BOOLEAN freeAdapter)
 	if (a->TxBuf != NULL) {
 		NdisFreeMemory(a->TxBuf, sizeof(DAYNAFN_WRITE), 0);
 		a->TxBuf = NULL;
+	}
+	if (a->StatsBuf != NULL) {
+		NdisFreeMemory(a->StatsBuf, sizeof(DAYNAFN_STATS), 0);
+		a->StatsBuf = NULL;
 	}
 	NdisFreeSpinLock(&a->TxLock);
 	if (freeAdapter)

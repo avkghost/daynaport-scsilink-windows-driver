@@ -32,6 +32,7 @@
 *.exe
 *.out
 *.app
+tests/daynaport_core_test
 *.i*86
 *.x86_64
 *.hex

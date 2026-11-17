@@ -30,7 +30,6 @@
 #include <ntddk.h>
 #include <ndis.h>
 #include <ntddscsi.h>
-#include <string.h>
 #include "..\win10-11\shared\daynaport.h"
 
 /* ---- tunables (defaults mirror linux-2.4) ---- */
@@ -69,6 +68,7 @@
 typedef struct _TXSLOT {
     UCHAR  Data[SCSILINK_MAXFRAME];
     USHORT Len;
+    PNDIS_PACKET Packet;
 } TXSLOT;
 
 typedef struct _SCSILINK_ADAPTER {
@@ -192,6 +192,7 @@ static NTSTATUS SCSLinkScsiCmdEx(SCSILINK_ADAPTER *a, PDEVICE_OBJECT dev,
     if (!dev)
         return STATUS_NO_SUCH_DEVICE;
 
+    RtlZeroMemory(&iosb, sizeof(iosb));
     RtlZeroMemory(a->ScsiBuf, bufLen);
     RtlZeroMemory(&sptd, sizeof(sptd));
     sptd.Length = sizeof(SCSI_PASS_THROUGH_DIRECT);
@@ -273,10 +274,12 @@ static BOOLEAN SCSLinkScsiDiscover(SCSILINK_ADAPTER *a)
                     continue;
 
                 if ((inq[0] & 0x1F) == 0x03 &&                 /* Processor */
-                    memcmp(inq + 8, SCSILINK_VENDOR,
-                           sizeof(SCSILINK_VENDOR) - 1) == 0 &&
-                    memcmp(inq + 16, SCSILINK_MODEL,
-                           sizeof(SCSILINK_MODEL) - 1) == 0) {
+                    RtlCompareMemory(inq + 8, SCSILINK_VENDOR,
+                                     sizeof(SCSILINK_VENDOR) - 1) ==
+                        sizeof(SCSILINK_VENDOR) - 1 &&
+                    RtlCompareMemory(inq + 16, SCSILINK_MODEL,
+                                     sizeof(SCSILINK_MODEL) - 1) ==
+                        sizeof(SCSILINK_MODEL) - 1) {
                     a->ScsiDevice = dev;
                     a->ScsiFileObject = file;
                     a->PathId = 0;
@@ -378,6 +381,52 @@ static VOID SCSLinkRxPushFree(SCSILINK_ADAPTER *a, ULONG idx)
         a->RxFreeStack[a->RxFreeCount++] = idx;
 }
 
+/* DaynaPORT returns frames without applying an Ethernet destination filter.
+ * Enforce the NDIS filter before allocating an indication packet. */
+static BOOLEAN SCSLinkAcceptFrame(SCSILINK_ADAPTER *a,
+                                  const unsigned char *frame, int len)
+{
+    UCHAR address[6];
+    UCHAR multicast[SCSILINK_MAX_MCAST][6];
+    ULONG filter;
+    ULONG multicastCount;
+    ULONG i;
+
+    if (len < 6)
+        return FALSE;
+    NdisAcquireSpinLock(&a->TxLock);
+    filter = a->PacketFilter;
+    RtlCopyMemory(address, a->CurAddr, 6);
+    multicastCount = a->McastCount;
+    if (multicastCount > SCSILINK_MAX_MCAST)
+        multicastCount = SCSILINK_MAX_MCAST;
+    if (multicastCount != 0)
+        RtlCopyMemory(multicast, a->McastList, multicastCount * 6);
+    NdisReleaseSpinLock(&a->TxLock);
+    if (filter == 0)
+        return FALSE;
+    if (filter & NDIS_PACKET_TYPE_PROMISCUOUS)
+        return TRUE;
+    if (filter & NDIS_PACKET_TYPE_ALL_LOCAL)
+        return TRUE;
+    if (RtlEqualMemory(frame, address, 6))
+        return (filter & NDIS_PACKET_TYPE_DIRECTED) != 0;
+    if (frame[0] == 0xFF && frame[1] == 0xFF && frame[2] == 0xFF &&
+        frame[3] == 0xFF && frame[4] == 0xFF && frame[5] == 0xFF)
+        return (filter & NDIS_PACKET_TYPE_BROADCAST) != 0;
+    if ((frame[0] & 1) == 0)
+        return FALSE;
+    if (filter & NDIS_PACKET_TYPE_ALL_MULTICAST)
+        return TRUE;
+    if ((filter & NDIS_PACKET_TYPE_MULTICAST) == 0)
+        return FALSE;
+    for (i = 0; i < multicastCount; i++) {
+        if (RtlEqualMemory(multicast[i], frame, 6))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static VOID SCSLinkDeliver(void *ctx, const unsigned char *frame, int len)
 {
     SCSILINK_ADAPTER *a = (SCSILINK_ADAPTER *)ctx;
@@ -386,6 +435,8 @@ static VOID SCSLinkDeliver(void *ctx, const unsigned char *frame, int len)
     ULONG idx;
     PUCHAR dst;
 
+    if (!SCSLinkAcceptFrame(a, frame, len))
+        return;
     if (frame[0] & 0x01) {
         if (frame[0] == 0xFF)
             a->RcvBroadcast++;
@@ -414,8 +465,11 @@ static VOID SCSLinkDeliver(void *ctx, const unsigned char *frame, int len)
     if (!pkt)
         goto drop;
     NdisAllocateBuffer(&buf, a->RecvBufferPool, dst, (UINT)len);
-    if (!buf)
+    if (!buf) {
+        NdisFreePacket(pkt);
+        pkt = NULL;
         goto drop;
+    }
     NdisChainBufferAtBack(pkt, buf);
     *(PULONG)pkt->ProtocolReserved = idx;
     NdisSetPacketStatus(pkt, NDIS_STATUS_SUCCESS);
@@ -642,12 +696,12 @@ static VOID SCSLinkSendPackets(NDIS_HANDLE MiniportAdapterContext,
             continue;
         }
         slot->Len = (USHORT)len;
+        slot->Packet = pkt;
 
         NdisAcquireSpinLock(&a->TxLock);
         SCSLinkTxEnqueue(a, slot);
         NdisReleaseSpinLock(&a->TxLock);
 
-        NdisMSendComplete(a->NdisHandle, pkt, NDIS_STATUS_SUCCESS);
         KeSetEvent(&a->TxEvent, 0, FALSE);
     }
 }
@@ -660,7 +714,7 @@ static VOID SCSLinkWorker(PVOID arg)
 {
     SCSILINK_ADAPTER *a = (SCSILINK_ADAPTER *)arg;
 
-    DAYNA_LOG(a, "worker started");
+    DAYNA_LOG(a, "%s", "worker started");
 
     while (!a->Halted) {
         if (!a->Enabled) {
@@ -690,17 +744,26 @@ static VOID SCSLinkWorker(PVOID arg)
             int sent = 0;
             while (sent < (int)a->TxBurst) {
                 PSCSILINK_TXSLOT slot;
+                PNDIS_PACKET pkt;
+                BOOLEAN ok;
                 NdisAcquireSpinLock(&a->TxLock);
                 slot = SCSLinkTxDequeue(a);
                 NdisReleaseSpinLock(&a->TxLock);
                 if (!slot)
                     break;
-                if (SCSLinkTxOne(a, slot)) {
+                ok = SCSLinkTxOne(a, slot);
+                pkt = slot->Packet;
+                slot->Packet = NULL;
+                if (ok) {
                     a->XmitOk++;
                     a->XmitBytes += slot->Len;
                 } else {
                     a->XmitErr++;
                 }
+                if (pkt)
+                    NdisMSendComplete(a->NdisHandle, pkt,
+                                      ok ? NDIS_STATUS_SUCCESS
+                                         : NDIS_STATUS_FAILURE);
                 NdisAcquireSpinLock(&a->TxLock);
                 SCSLinkTxRelease(a, slot);
                 NdisReleaseSpinLock(&a->TxLock);
@@ -738,13 +801,33 @@ static VOID SCSLinkWorker(PVOID arg)
  *  NDIS miniport callbacks.
  * ------------------------------------------------------------------ */
 
-static NDIS_STATUS SCSLinkInit(NDIS_HANDLE MiniportAdapterHandle,
-                               NDIS_HANDLE MiniportDriverContext,
-                               PNDIS_MINIPORT_INIT_PARAMETERS p)
+static NDIS_STATUS SCSLinkInit(PNDIS_STATUS OpenErrorStatus,
+                               PUINT SelectedMediumIndex,
+                               PNDIS_MEDIUM MediumArray,
+                               UINT MediumArraySize,
+                               NDIS_HANDLE MiniportAdapterHandle,
+                               NDIS_HANDLE WrapperConfigurationContext)
 {
     SCSILINK_ADAPTER *a;
     NDIS_STATUS status = NDIS_STATUS_FAILURE;
+    NDIS_STATUS poolStatus;
     ULONG i;
+
+    (void)WrapperConfigurationContext;
+    if (OpenErrorStatus)
+        *OpenErrorStatus = NDIS_STATUS_SUCCESS;
+    if (!SelectedMediumIndex || !MediumArray || MediumArraySize == 0)
+        return NDIS_STATUS_FAILURE;
+    for (i = 0; i < MediumArraySize; i++) {
+        if (MediumArray[i] == NdisMedium802_3)
+            break;
+    }
+    if (i == MediumArraySize) {
+        if (OpenErrorStatus)
+            *OpenErrorStatus = NDIS_STATUS_UNSUPPORTED_MEDIA;
+        return NDIS_STATUS_UNSUPPORTED_MEDIA;
+    }
+    *SelectedMediumIndex = i;
 
     a = (SCSILINK_ADAPTER *)ExAllocatePoolWithTag(
             NonPagedPool, sizeof(SCSILINK_ADAPTER), SCSILINK_MEM_TAG);
@@ -754,12 +837,6 @@ static NDIS_STATUS SCSLinkInit(NDIS_HANDLE MiniportAdapterHandle,
     a->NdisHandle = MiniportAdapterHandle;
     a->PathId = a->TargetId = a->Lun = 0xFF;
 
-    /* NDIS 5 PnP miniports declare their medium in the init parameters. */
-    if (p) {
-        p->Medium = NdisMedium802_3;
-        p->MediumArraySize = 1;
-        p->MediumArray[0] = NdisMedium802_3;
-    }
     a->PollMs = SCSILINK_DEFAULT_POLL_MS;
     a->Poll0Ms = SCSILINK_DEFAULT_POLL0_MS;
     a->FastHold = SCSILINK_DEFAULT_FAST_HOLD;
@@ -810,13 +887,13 @@ static NDIS_STATUS SCSLinkInit(NDIS_HANDLE MiniportAdapterHandle,
             goto err;
     }
 
-    NdisAllocatePacketPool(&a->RecvPacketPool, MiniportAdapterHandle,
+    NdisAllocatePacketPool(&poolStatus, &a->RecvPacketPool,
                            SCSILINK_RX_BUFFERS, sizeof(ULONG));
-    if (!a->RecvPacketPool)
+    if (poolStatus != NDIS_STATUS_SUCCESS || !a->RecvPacketPool)
         goto err;
-    NdisAllocateBufferPool(&a->RecvBufferPool, MiniportAdapterHandle,
-                           SCSILINK_RX_BUFFERS, SCSILINK_RX_BUF_LEN);
-    if (!a->RecvBufferPool)
+    NdisAllocateBufferPool(&poolStatus, &a->RecvBufferPool,
+                           SCSILINK_RX_BUFFERS);
+    if (poolStatus != NDIS_STATUS_SUCCESS || !a->RecvBufferPool)
         goto err;
 
     NdisMSetAttributesEx(MiniportAdapterHandle, a, 0, 0);
@@ -840,6 +917,8 @@ err:
 static VOID SCSLinkHalt(NDIS_HANDLE MiniportAdapterContext)
 {
     SCSILINK_ADAPTER *a = (SCSILINK_ADAPTER *)MiniportAdapterContext;
+    PSCSILINK_TXSLOT slot;
+    PNDIS_PACKET pkt;
 
     if (!a)
         return;
@@ -852,6 +931,20 @@ static VOID SCSLinkHalt(NDIS_HANDLE MiniportAdapterContext)
             ZwClose(a->WorkerHandle);
             a->WorkerHandle = NULL;
         }
+    }
+    for (;;) {
+        NdisAcquireSpinLock(&a->TxLock);
+        slot = SCSLinkTxDequeue(a);
+        NdisReleaseSpinLock(&a->TxLock);
+        if (!slot)
+            break;
+        pkt = slot->Packet;
+        slot->Packet = NULL;
+        if (pkt)
+            NdisMSendComplete(a->NdisHandle, pkt, NDIS_STATUS_FAILURE);
+        NdisAcquireSpinLock(&a->TxLock);
+        SCSLinkTxRelease(a, slot);
+        NdisReleaseSpinLock(&a->TxLock);
     }
     SCSLinkReleaseScsi(a);
     if (a->RecvBufferPool) {
@@ -886,8 +979,11 @@ static BOOLEAN SCSLinkCheckForHang(NDIS_HANDLE MiniportAdapterContext)
     SCSILINK_ADAPTER *a = (SCSILINK_ADAPTER *)MiniportAdapterContext;
     LARGE_INTEGER now = KeQueryTickCount();
     LONGLONG ticks = now.QuadPart - a->LastPollTick.QuadPart;
+    ULONGLONG limit = ((ULONGLONG)4000 * 10000 +
+                       KeQueryTimeIncrement() - 1) /
+                      KeQueryTimeIncrement();
 
-    if (a->Enabled && ticks > 4000)         /* ~4 s of ms-resolution ticks */
+    if (a->Enabled && ticks > (LONGLONG)limit)
         return TRUE;
     return FALSE;
 }
@@ -895,6 +991,11 @@ static BOOLEAN SCSLinkCheckForHang(NDIS_HANDLE MiniportAdapterContext)
 static NDIS_STATUS SCSLinkReset(NDIS_HANDLE MiniportAdapterContext,
                                 PBOOLEAN AddressingReset)
 {
+    /* The adapter has no separate hardware-reset primitive.  A full reset
+     * must be coordinated with the worker and completed synchronously or via
+     * NdisMResetComplete; do not issue SCSI I/O from this callback until that
+     * contract is implemented and verified on the target NDIS version. */
+    (void)MiniportAdapterContext;
     *AddressingReset = FALSE;
     return NDIS_STATUS_SUCCESS;
 }
@@ -1149,7 +1250,9 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
             *BytesNeeded = 6;
             status = NDIS_STATUS_BUFFER_TOO_SHORT;
         } else {
+            NdisAcquireSpinLock(&a->TxLock);
             RtlCopyMemory(a->CurAddr, InfoBuffer, 6);
+            NdisReleaseSpinLock(&a->TxLock);
             *BytesRead = 6;
         }
         break;
@@ -1158,8 +1261,16 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
         if (InfoBufferLength < sizeof(ULONG)) {
             *BytesNeeded = sizeof(ULONG);
             status = NDIS_STATUS_BUFFER_TOO_SHORT;
+        } else if (*((PULONG)InfoBuffer) &
+                   ~(NDIS_PACKET_TYPE_DIRECTED |
+                     NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_MULTICAST |
+                     NDIS_PACKET_TYPE_ALL_MULTICAST |
+                     NDIS_PACKET_TYPE_PROMISCUOUS | NDIS_PACKET_TYPE_ALL_LOCAL)) {
+            status = NDIS_STATUS_NOT_SUPPORTED;
         } else {
+            NdisAcquireSpinLock(&a->TxLock);
             a->PacketFilter = *((PULONG)InfoBuffer);
+            NdisReleaseSpinLock(&a->TxLock);
             *BytesRead = sizeof(ULONG);
         }
         break;
@@ -1171,8 +1282,10 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
             *BytesNeeded = SCSILINK_MAX_MCAST * 6;
             status = NDIS_STATUS_BUFFER_TOO_SHORT;
         } else {
+            NdisAcquireSpinLock(&a->TxLock);
             RtlCopyMemory(a->McastList, InfoBuffer, InfoBufferLength);
             a->McastCount = InfoBufferLength / 6;
+            NdisReleaseSpinLock(&a->TxLock);
             *BytesRead = InfoBufferLength;
         }
         break;
@@ -1182,8 +1295,10 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
             *BytesNeeded = 6;
             status = NDIS_STATUS_BUFFER_TOO_SHORT;
         } else if (a->McastCount < SCSILINK_MAX_MCAST) {
+            NdisAcquireSpinLock(&a->TxLock);
             RtlCopyMemory(a->McastList[a->McastCount], InfoBuffer, 6);
             a->McastCount++;
+            NdisReleaseSpinLock(&a->TxLock);
             *BytesRead = 6;
         } else {
             status = NDIS_STATUS_FAILURE;
@@ -1196,6 +1311,7 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
             *BytesNeeded = 6;
             status = NDIS_STATUS_BUFFER_TOO_SHORT;
         } else {
+            NdisAcquireSpinLock(&a->TxLock);
             for (i = 0; i < a->McastCount; i++) {
                 if (RtlEqualMemory(a->McastList[i], InfoBuffer, 6)) {
                     if (i + 1 < a->McastCount)
@@ -1205,6 +1321,7 @@ static NDIS_STATUS SCSLinkSetInfo(NDIS_HANDLE MiniportAdapterContext,
                     break;
                 }
             }
+            NdisReleaseSpinLock(&a->TxLock);
             *BytesRead = 6;
         }
         break;
@@ -1300,7 +1417,7 @@ static VOID SCSLinkReadTunables(SCSILINK_ADAPTER *a)
     /* Clamp like linux scsilink_set_tx_burst / scsilink_set_rx_req_len; a 0
      * TxBurst stalls the fairness loop, an over-long RxReqLen overruns Rbuf. */
     if (a->TxBurst < 1) {
-        DAYNA_LOG(a, "TxBurst clamped to 1");
+        DAYNA_LOG(a, "%s", "TxBurst clamped to 1");
         a->TxBurst = 1;
     } else if (a->TxBurst > SCSILINK_MAX_TX_BURST) {
         DAYNA_LOG(a, "TxBurst clamped to %lu", (ULONG)SCSILINK_MAX_TX_BURST);
@@ -1345,7 +1462,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     chars.ReturnPacketHandler = SCSLinkReturnPacket;
     chars.PnPEventHandler = SCSLinkPnPEvent;
 
-    status = NdisMRegisterMiniport(0, &chars, sizeof(chars));
+    status = NdisMRegisterMiniport(wrapper, &chars, sizeof(chars));
     if (status != NDIS_STATUS_SUCCESS)
         NdisTerminateWrapper(wrapper, NULL);
     return status;

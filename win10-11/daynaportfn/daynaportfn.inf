@@ -34,6 +34,9 @@ DefaultDestDir  = 12
 %DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI/Link&Rev_1.4a
 %DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI/Link
 %DeviceDesc% = DaynaPortFn_Install, SCSI\Processor&Ven_Dayna&Prod_SCSI
+;; BlueSCSI/ZuluSCSI/PiSCSI may expose only the generic Processor ID.  Keep
+;; this fallback, but install it only after confirming the node's INQUIRY
+;; vendor/product in Device Manager.
 %DeviceDesc% = DaynaPortFn_Install, SCSI\Processor
 
 [DaynaPortFn_Install.NT]

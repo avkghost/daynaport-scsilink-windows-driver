@@ -32,9 +32,9 @@ brought up without the Win9x DDK and real hardware:
 
 1. **ASPI ring-0 dispatch** — `DaynascAspiSend()` in `daynasc.vxd.c` is a
    buildable stub.  Confirm the ASPI32 VxD service name/convention and swap in
-   the real call (ASPI command service or the IOS path).  Everything else in
-   the VxD (W32 device-I/O entry, global-event post, FIND, serialization) is
-   complete.
+   the real call (ASPI command service or the IOS path).  The surrounding VxD
+   code (W32 device-I/O entry, global-event post, FIND, serialization) remains
+   unvalidated until that call is wired and built.
 2. **.sys → VxD channel** — the .sys calls `CreateFileW`/`DeviceIoControl`/
    `CreateThread`/`WaitForSingleObject` from ring 0 through ntkern.  Verify
    these exports against the 9x DDK's ntkern thunk (the declarations at the
@@ -67,3 +67,10 @@ Same `PollMs`, `Poll0Ms`, `FastHold`, `TxBurst`, `RxReqLen`, `UsbBridge`,
 * USB bridge: 9x has no USB stack worth targeting here; leave `UsbBridge` = 0.
 * First priority for hardware bring-up is win2kxp (NT pass-through is the
   simplest transport); apply the same poll/arbitration fixes to this port.
+* `CheckForHang` converts the 4-second threshold through
+  `KeQueryTimeIncrement`; it is not a fixed system-tick count.
+* The NDIS 4 miniport now uses the classic initialization, attributes and pool
+  APIs. TX packets remain owned by the miniport until the worker completes the
+  corresponding SCSI `SEND`; queued packets are failed during halt.
+* The main adapter install now references the VxD copy/registry sections, but
+  the exact VMM32Files registration still requires a real Win9x setup test.

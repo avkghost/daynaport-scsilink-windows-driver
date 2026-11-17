@@ -1,0 +1,22 @@
+name: Protocol core tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  c89-protocol-core:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build and run protocol-core tests
+        run: make -C tests test
+
+      - name: Clean test output
+        if: always()
+        run: make -C tests clean
